@@ -59,6 +59,33 @@
             </controls:SettingsCard>
 
             <controls:SettingsCard
+                Description="Background of the gallery and settings pages. Default follows the theme."
+                Header="Canvas color"
+                HeaderIcon="{ui:FontIcon Glyph=&#xE790;}">
+                <ComboBox
+                    x:Name="CanvasPresetCombo"
+                    AutomationProperties.AutomationId="CmbCanvasColor"
+                    MinWidth="180"
+                    SelectedIndex="{x:Bind CanvasPresetIndex, Mode=TwoWay}">
+                    <ComboBoxItem Content="Theme default" />
+                    <ComboBoxItem Content="Photos (#272727)" />
+                    <ComboBoxItem Content="Task Manager (#191919)" />
+                    <ComboBoxItem Content="Preview pane (#1C1C1C)" />
+                    <ComboBoxItem Content="Custom" />
+                </ComboBox>
+            </controls:SettingsCard>
+            <ColorPicker
+                x:Name="CanvasColorPicker"
+                Margin="48,0,0,16"
+                HorizontalAlignment="Left"
+                ColorChanged="OnCanvasColorChanged"
+                IsAlphaEnabled="False"
+                IsColorChannelTextInputVisible="True"
+                IsColorPreviewVisible="True"
+                IsHexInputVisible="True"
+                Visibility="{x:Bind local:SettingsPage.BoolVis(ShowCustomCanvasPicker), Mode=OneWay}" />
+
+            <controls:SettingsCard
                 Description="Size of masonry columns and river rows."
                 Header="Layout density"
                 HeaderIcon="{ui:FontIcon Glyph=&#xF0E2;}">

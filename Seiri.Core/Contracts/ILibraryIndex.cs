@@ -8,7 +8,7 @@ public interface ILibraryIndex : IAsyncDisposable
     string GeneratedFolderName { get; }
 
     Task InitializeAsync(CancellationToken cancellationToken = default);
-    Task UpsertMediaAsync(IReadOnlyList<MediaItem> items, CancellationToken cancellationToken = default);
+    Task<bool> UpsertMediaAsync(IReadOnlyList<MediaItem> items, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<MediaItem>> QueryAsync(MediaQuery query, CancellationToken cancellationToken = default);
     Task<int> CountAsync(MediaQuery query, CancellationToken cancellationToken = default);
     Task<LibraryInfo> GetInfoAsync(CancellationToken cancellationToken = default);
@@ -35,4 +35,5 @@ public interface ILibraryIndex : IAsyncDisposable
     Task DeleteMediaAsync(long id, CancellationToken cancellationToken = default);
     Task UpdatePathsAsync(long id, RenamePlan plan, CancellationToken cancellationToken = default);
     Task CheckpointAsync(CancellationToken cancellationToken = default);
+    Task RecalcUseCountsAsync(CancellationToken cancellationToken = default);
 }

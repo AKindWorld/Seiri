@@ -1,0 +1,25 @@
+<Project>
+  <!--
+    SqliteConnection's static constructor calls ApplicationData.Current.
+    Unpackaged Seiri has no package identity, so that throws InvalidOperationException
+    0x80073D54. Visual Studio stops on it as user-unhandled even when Break when thrown
+    is off. Overwrite that probe with a return, in the existing method body, so the
+    assembly metadata stays intact.
+  -->
+  <Target Name="StripSqlitePackageProbe"
+          AfterTargets="Build;Publish"
+          Condition="'$(DesignTimeBuild)' != 'true' and '$(SkipSqliteProbePatch)' != 'true'">
+    <ItemGroup>
+      <_SqliteProbeDll Include="$(TargetDir)Microsoft.Data.Sqlite.dll" Condition="Exists('$(TargetDir)Microsoft.Data.Sqlite.dll')" />
+      <_SqliteProbeDll Include="$(PublishDir)Microsoft.Data.Sqlite.dll"
+                       Condition="'$(PublishDir)' != '' and '$(PublishDir)' != '$(TargetDir)' and Exists('$(PublishDir)Microsoft.Data.Sqlite.dll')" />
+    </ItemGroup>
+    <MSBuild Projects="$(MSBuildThisFileDirectory)tools\PatchSqlitePackageProbe\PatchSqlitePackageProbe.csproj"
+             Properties="Configuration=Release"
+             RemoveProperties="RuntimeIdentifier;RuntimeIdentifiers;Platform;SelfContained"
+             Targets="Build"
+             Condition="'@(_SqliteProbeDll)' != ''" />
+    <Exec Command="dotnet exec &quot;$(MSBuildThisFileDirectory)tools\PatchSqlitePackageProbe\bin\Release\net10.0\PatchSqlitePackageProbe.dll&quot; &quot;%(_SqliteProbeDll.Identity)&quot;"
+          Condition="'@(_SqliteProbeDll)' != ''" />
+  </Target>
+</Project>

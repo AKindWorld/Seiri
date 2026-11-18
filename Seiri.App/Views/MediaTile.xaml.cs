@@ -2,13 +2,11 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
-using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Seiri.Core;
 using Seiri.Core.Models;
 using Seiri.Services;
 using Windows.Foundation;
-using Windows.UI;
 
 namespace Seiri.Views;
 
@@ -152,7 +150,7 @@ public sealed partial class MediaTile : UserControl
 
         try
         {
-            await App.Shell.Thumbs.EnsureAsync(item);
+            await App.Shell.Thumbs.EnsureAsync(item).ConfigureAwait(true);
             if (serial != _loadSerial || !ReferenceEquals(Item, item))
             {
                 return;
@@ -164,16 +162,23 @@ public sealed partial class MediaTile : UserControl
                 return;
             }
 
-            var source = await TileImageFactory.CreateAsync(
-                path,
-                DecodeWidth(),
-                App.Shell.UseHardwareAcceleration && !GpuWork.YieldGpuToOnnx);
-            if (serial != _loadSerial || !ReferenceEquals(Item, item))
+            var decodeWidth = DecodeWidth();
+            var hardware = App.Shell.UseHardwareAcceleration && !GpuWork.YieldGpuToOnnx;
+            await UiThread.RunAsync(async () =>
             {
-                return;
-            }
+                if (serial != _loadSerial || !ReferenceEquals(Item, item))
+                {
+                    return;
+                }
 
-            ThumbImage.Source = source;
+                var source = await TileImageFactory.CreateAsync(path, decodeWidth, hardware).ConfigureAwait(true);
+                if (serial != _loadSerial || !ReferenceEquals(Item, item))
+                {
+                    return;
+                }
+
+                ThumbImage.Source = source;
+            }).ConfigureAwait(true);
         }
         catch
         {
@@ -192,13 +197,10 @@ public sealed partial class MediaTile : UserControl
     {
         var gallery = App.Shell.Gallery;
         var select = gallery.IsSelectMode;
-        SelectMark.Visibility = select ? Visibility.Visible : Visibility.Collapsed;
+        SelectBox.Visibility = select ? Visibility.Visible : Visibility.Collapsed;
         var checkedItem = select && gallery.IsChecked(Item);
+        SelectBox.IsChecked = checkedItem;
         SelectChrome.Visibility = checkedItem ? Visibility.Visible : Visibility.Collapsed;
-        SelectCheck.Visibility = checkedItem ? Visibility.Visible : Visibility.Collapsed;
-        SelectCircle.Fill = checkedItem
-            ? (Brush)Application.Current.Resources["AccentFillColorDefaultBrush"]
-            : new SolidColorBrush(Color.FromArgb(0x99, 0, 0, 0));
     }
 
     protected override Size MeasureOverride(Size availableSize)

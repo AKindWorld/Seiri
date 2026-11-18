@@ -13,6 +13,7 @@ public sealed partial class TagsPage : Page
     public TagsPage()
     {
         InitializeComponent();
+        NavigationCacheMode = Microsoft.UI.Xaml.Navigation.NavigationCacheMode.Required;
     }
 
     public static Visibility BoolVis(bool value) =>

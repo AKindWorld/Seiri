@@ -52,26 +52,36 @@ public sealed class ThumbnailGenerator
         var file = await StorageFile.GetFileFromPathAsync(source);
         using var stream = await file.OpenAsync(FileAccessMode.Read);
         var decoder = await BitmapDecoder.CreateAsync(stream);
-        var width = decoder.PixelWidth;
-        var height = decoder.PixelHeight;
+        var storedW = decoder.PixelWidth;
+        var storedH = decoder.PixelHeight;
+        var orientedW = decoder.OrientedPixelWidth;
+        var orientedH = decoder.OrientedPixelHeight;
+        if (orientedW == 0 || orientedH == 0)
+        {
+            orientedW = storedW;
+            orientedH = storedH;
+        }
 
         if (File.Exists(dest) && new FileInfo(dest).Length > 0
             && File.GetLastWriteTimeUtc(dest) >= File.GetLastWriteTimeUtc(source)
-            && (!verifyShape || !await IsStaleSquareThumbAsync(dest, width, height)))
+            && (!verifyShape || !await IsStaleThumbAsync(dest, orientedW, orientedH)))
         {
             return await ColorFromFileAsync(dest);
         }
 
-        var longEdge = Math.Max(width, height);
+        var longEdge = Math.Max(orientedW, orientedH);
         var outLong = Math.Min(512u, longEdge);
         var scale = outLong / (double)longEdge;
-        var scaledW = Math.Max(1u, (uint)Math.Round(width * scale));
-        var scaledH = Math.Max(1u, (uint)Math.Round(height * scale));
+        // BitmapTransform scaling runs before EXIF orientation.
+        var transformW = Math.Max(1u, (uint)Math.Round(storedW * scale));
+        var transformH = Math.Max(1u, (uint)Math.Round(storedH * scale));
+        var outW = Math.Max(1u, (uint)Math.Round(orientedW * scale));
+        var outH = Math.Max(1u, (uint)Math.Round(orientedH * scale));
 
         var transform = new BitmapTransform
         {
-            ScaledWidth = scaledW,
-            ScaledHeight = scaledH,
+            ScaledWidth = transformW,
+            ScaledHeight = transformH,
             InterpolationMode = BitmapInterpolationMode.Fant
         };
 
@@ -82,7 +92,15 @@ public sealed class ThumbnailGenerator
             ExifOrientationMode.RespectExifOrientation,
             ColorManagementMode.DoNotColorManage);
         var pixels = pixelData.DetachPixelData();
-        var bucket = ColorBucket.FromBgra(pixels, (int)scaledW, (int)scaledH);
+        var expected = (int)outW * (int)outH * 4;
+        if (pixels.Length < expected)
+        {
+            outW = transformW;
+            outH = transformH;
+            expected = (int)outW * (int)outH * 4;
+        }
+
+        var bucket = ColorBucket.FromBgra(pixels, (int)outW, (int)outH);
 
         var tmp = dest + ".tmp";
         if (File.Exists(tmp))
@@ -96,8 +114,8 @@ public sealed class ThumbnailGenerator
             encoder.SetPixelData(
                 BitmapPixelFormat.Bgra8,
                 BitmapAlphaMode.Premultiplied,
-                scaledW,
-                scaledH,
+                outW,
+                outH,
                 decoder.DpiX,
                 decoder.DpiY,
                 pixels);
@@ -141,7 +159,7 @@ public sealed class ThumbnailGenerator
                 BitmapPixelFormat.Bgra8,
                 BitmapAlphaMode.Premultiplied,
                 new BitmapTransform(),
-                ExifOrientationMode.RespectExifOrientation,
+                ExifOrientationMode.IgnoreExifOrientation,
                 ColorManagementMode.DoNotColorManage);
             return ColorBucket.FromBgra(pixel.DetachPixelData(), (int)decoder.PixelWidth, (int)decoder.PixelHeight);
         }
@@ -217,19 +235,21 @@ public sealed class ThumbnailGenerator
         }
     }
 
-    private static async Task<bool> IsStaleSquareThumbAsync(string dest, uint sourceWidth, uint sourceHeight)
+    private static async Task<bool> IsStaleThumbAsync(string dest, uint orientedWidth, uint orientedHeight)
     {
-        if (sourceWidth == sourceHeight)
-        {
-            return false;
-        }
-
         try
         {
             var file = await StorageFile.GetFileFromPathAsync(dest);
             using var stream = await file.OpenAsync(FileAccessMode.Read);
             var decoder = await BitmapDecoder.CreateAsync(stream);
-            return decoder.PixelWidth == decoder.PixelHeight;
+            if (orientedWidth == 0 || orientedHeight == 0 || decoder.PixelWidth == 0 || decoder.PixelHeight == 0)
+            {
+                return true;
+            }
+
+            var sourceLandscape = orientedWidth >= orientedHeight;
+            var thumbLandscape = decoder.PixelWidth >= decoder.PixelHeight;
+            return sourceLandscape != thumbLandscape;
         }
         catch
         {

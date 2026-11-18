@@ -4,7 +4,9 @@
       "commandName": "MsixPackage"
     },
     "Seiri (Unpackaged)": {
-      "commandName": "Project"
+      "commandName": "Project",
+      "nativeDebugging": true,
+      "hotReloadEnabled": false
     }
   }
 }

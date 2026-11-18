@@ -24,29 +24,10 @@
                 CornerRadius="{StaticResource TileCornerRadius}"
                 IsHitTestVisible="False"
                 Visibility="Collapsed" />
-            <Grid
-                x:Name="SelectMark"
-                Width="24"
-                Height="24"
-                Margin="8"
-                HorizontalAlignment="Left"
-                VerticalAlignment="Top"
-                IsHitTestVisible="False"
-                Visibility="Collapsed">
-                <Ellipse
-                    x:Name="SelectCircle"
-                    Fill="#99000000"
-                    Stroke="White"
-                    StrokeThickness="2" />
-                <FontIcon
-                    x:Name="SelectCheck"
-                    HorizontalAlignment="Center"
-                    VerticalAlignment="Center"
-                    FontSize="12"
-                    Foreground="White"
-                    Glyph="&#xE73E;"
-                    Visibility="Collapsed" />
-            </Grid>
+            <CheckBox
+                x:Name="SelectBox"
+                Style="{StaticResource TileSelectCheckBoxStyle}"
+                Visibility="Collapsed" />
             <InfoBadge
                 x:Name="TagBadge"
                 HorizontalAlignment="Right"

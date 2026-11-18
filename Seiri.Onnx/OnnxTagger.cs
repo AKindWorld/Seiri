@@ -3,14 +3,13 @@ using Seiri.Core;
 using Seiri.Core.Contracts;
 using Seiri.Core.Models;
 using Seiri.Core.Tagging;
-using Seiri.Infrastructure;
 
-namespace Seiri.Services;
+namespace Seiri.Onnx;
 
 public sealed class OnnxTagger : ITagger
 {
     private readonly ModelCatalogEntry _entry;
-    private readonly IAppHome _home;
+    private readonly string _modelsDirectory;
     private readonly string _provider;
     private readonly SemaphoreSlim _run = new(1, 1);
     private InferenceSession? _session;
@@ -22,10 +21,10 @@ public sealed class OnnxTagger : ITagger
     public bool IsDirectMl => _dml;
     public string RequestedProvider => _provider;
 
-    public OnnxTagger(ModelCatalogEntry entry, IAppHome home, string executionProvider)
+    public OnnxTagger(ModelCatalogEntry entry, string modelsDirectory, string executionProvider)
     {
         _entry = entry;
-        _home = home;
+        _modelsDirectory = modelsDirectory;
         _provider = executionProvider;
     }
 
@@ -89,28 +88,43 @@ public sealed class OnnxTagger : ITagger
     {
         var session = _session ?? throw new InvalidOperationException("ONNX session is not loaded.");
         var pixai = _entry.Preprocess.Equals("PixaiV09", StringComparison.OrdinalIgnoreCase);
-        var tensorData = pixai
-            ? PixaiPreprocess.FromBgra(image.Bgra, image.Width, image.Height)
-            : WdV3Preprocess.FromBgra(image.Bgra, image.Width, image.Height);
-        var shape = pixai ? PixaiPreprocess.Shape : WdV3Preprocess.Shape;
-
-        using var input = OrtValue.CreateTensorValueFromMemory(tensorData, shape);
-        var inputs = new Dictionary<string, OrtValue> { [_inputName] = input };
-        using var runOptions = new RunOptions();
-        using var results = session.Run(runOptions, inputs, [_outputName]);
-        if (results.Count == 0)
+        var pin = System.Runtime.InteropServices.GCHandle.Alloc(image.Bgra, System.Runtime.InteropServices.GCHandleType.Pinned);
+        try
         {
-            throw new InvalidOperationException($"Model '{_entry.Id}' returned no outputs.");
-        }
+            var tensorData = pixai
+                ? PixaiPreprocess.FromBgra(image.Bgra, image.Width, image.Height)
+                : WdV3Preprocess.FromBgra(image.Bgra, image.Width, image.Height);
+            var shape = pixai ? PixaiPreprocess.Shape : WdV3Preprocess.Shape;
 
-        var scores = results[0].GetTensorDataAsSpan<float>();
-        return TagCsvParser.ToResult(_entry.Id, scores, _tags, options);
+            var owned = (float[])tensorData.Clone();
+            using var input = OrtValue.CreateTensorValueFromMemory(owned, shape);
+            var inputs = new Dictionary<string, OrtValue> { [_inputName] = input };
+            using var runOptions = new RunOptions();
+            AppLog.Heartbeat($"run '{_entry.Id}'");
+            using var results = session.Run(runOptions, inputs, [_outputName]);
+            if (results.Count == 0)
+            {
+                throw new InvalidOperationException($"Model '{_entry.Id}' returned no outputs.");
+            }
+
+            var span = results[0].GetTensorDataAsSpan<float>();
+            var scores = new float[span.Length];
+            span.CopyTo(scores);
+            return TagCsvParser.ToResult(_entry.Id, scores, _tags, options);
+        }
+        finally
+        {
+            if (pin.IsAllocated)
+            {
+                pin.Free();
+            }
+        }
     }
 
     private void LoadSession()
     {
-        var onnx = ModelDownloader.FilePath(_home, _entry.Id, "model.onnx");
-        var csv = ModelDownloader.FilePath(_home, _entry.Id, "selected_tags.csv");
+        var onnx = Path.Combine(_modelsDirectory, _entry.Id, "model.onnx");
+        var csv = Path.Combine(_modelsDirectory, _entry.Id, "selected_tags.csv");
         if (!File.Exists(onnx) || !File.Exists(csv))
         {
             throw new FileNotFoundException($"Model '{_entry.Id}' is not installed.");
@@ -147,7 +161,7 @@ public sealed class OnnxTagger : ITagger
 
     private void RecreateOnCpu()
     {
-        var onnx = ModelDownloader.FilePath(_home, _entry.Id, "model.onnx");
+        var onnx = Path.Combine(_modelsDirectory, _entry.Id, "model.onnx");
         _session?.Dispose();
         _session = new InferenceSession(onnx, CreateSessionOptions(dml: false));
         _dml = false;
@@ -171,12 +185,15 @@ public sealed class OnnxTagger : ITagger
         {
             GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_BASIC,
             ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
-            EnableMemoryPattern = false
+            EnableMemoryPattern = false,
+            EnableCpuMemArena = false,
+            IntraOpNumThreads = 1,
+            InterOpNumThreads = 1,
+            LogSeverityLevel = OrtLoggingLevel.ORT_LOGGING_LEVEL_ERROR
         };
 
         if (dml)
         {
-            options.EnableCpuMemArena = false;
             try
             {
                 options.AddSessionConfigEntry("ep.dml.enable_graph_capture", "0");

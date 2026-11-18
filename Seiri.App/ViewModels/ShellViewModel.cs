@@ -25,6 +25,18 @@ public partial class ShellViewModel : ObservableObject
     private OnnxEmbedder? _embedder;
     private RailSection _gallerySection = RailSection.All;
     private string? _galleryRoot;
+    private readonly object _rescanLock = new();
+    private readonly SemaphoreSlim _libraryUi = new(1, 1);
+    private bool _rescanRunning;
+    private string? _rescanQueued;
+    private int _libraryJobId;
+    private int _libraryJobClosed;
+    private long _lastLibraryReportMs;
+    private LibraryJobPhase _lastLibraryPhase;
+    private int _thumbJobId;
+    private int _thumbDone;
+    private int _thumbTotal;
+    private string _thumbFolder = "library";
 
     public ShellViewModel(
         LibraryService libraries,
@@ -48,6 +60,8 @@ public partial class ShellViewModel : ObservableObject
         Settings.HardwareAcceleration ??= true;
         Thumbs = new ThumbnailQueue(thumbs, libraries);
         Gallery = new GalleryViewModel(this);
+        Thumbs.DimensionsChanged += Gallery.ApplyDimensions;
+        Thumbs.ThumbBacklogCompleted += OnThumbBacklogCompleted;
         _hasher = new ContentHasher(libraries);
         _aliasStore = new TagAliasStore(appHome);
         foreach (var entry in catalog.Concat(Settings.CustomModels))
@@ -121,6 +135,18 @@ public partial class ShellViewModel : ObservableObject
     [ObservableProperty]
     public partial string LoadingMessage { get; set; } = "Loading library…";
 
+    [ObservableProperty]
+    public partial bool IsScanning { get; set; }
+
+    [ObservableProperty]
+    public partial bool ScanIsDeterminate { get; set; }
+
+    [ObservableProperty]
+    public partial double ScanPercent { get; set; }
+
+    [ObservableProperty]
+    public partial string ScanMessage { get; set; } = string.Empty;
+
     public bool CanTag => !IsTagging && HasEnabledModel && Libraries.Count > 0;
     public bool CanTagCurrent => CanTag && Gallery.SelectedItem is { Kind: MediaKind.Image };
     public bool HasEnabledModel => Models.Any(IsTaggerEnabled);
@@ -165,23 +191,26 @@ public partial class ShellViewModel : ObservableObject
         LoadingMessage = "Opening libraries…";
         try
         {
-            var infos = await Task.Run(() => _libraries.LoadPersistedAsync());
-            Libraries.Clear();
-            foreach (var info in infos)
+            var infos = await Task.Run(() => _libraries.LoadPersistedAsync()).ConfigureAwait(true);
+            await UiThread.RunAsync(() =>
             {
-                Libraries.Add(info);
-                if (!info.IsOffline)
+                Libraries.Clear();
+                foreach (var info in infos)
                 {
-                    _watcher.Watch(info.RootPath);
+                    Libraries.Add(info);
+                    if (!info.IsOffline)
+                    {
+                        _watcher.Watch(info.RootPath);
+                    }
                 }
-            }
+            }).ConfigureAwait(true);
 
             if (Settings.UseDanbooruAliases)
             {
                 LoadingMessage = "Loading tag aliases…";
                 try
                 {
-                    var loaded = await Task.Run(() => _aliasStore.Load());
+                    var loaded = await Task.Run(() => _aliasStore.Load()).ConfigureAwait(true);
                     _libraries.Aliases = loaded.IsLoaded ? loaded : null;
                 }
                 catch (Exception ex)
@@ -220,79 +249,365 @@ public partial class ShellViewModel : ObservableObject
     public async Task AddLibraryAsync(string path)
     {
         ErrorMessage = null;
-        Status = "Scanning…";
+        var folder = new DirectoryInfo(path).Name;
+        var job = BeginLibraryJob(folder);
         LibraryInfo info;
+        await _libraryUi.WaitAsync().ConfigureAwait(false);
         try
         {
-            info = await _libraries.AddAsync(path);
+            info = await Task.Run(() => _libraries.AddAsync(path, progress: progress => ReportLibrary(job, progress))).ConfigureAwait(false);
+            await UiThread.RunAsync(async () =>
+            {
+                var existing = Libraries.FirstOrDefault(l => l.RootPath.Equals(info.RootPath, StringComparison.OrdinalIgnoreCase));
+                if (existing is not null)
+                {
+                    Libraries.Remove(existing);
+                }
+
+                Libraries.Add(info);
+                _watcher.Watch(info.RootPath);
+                await Gallery.RefreshAsync().ConfigureAwait(true);
+                Status = $"{info.ImageCount} photo{(info.ImageCount == 1 ? "" : "s")}, {info.VideoCount} video{(info.VideoCount == 1 ? "" : "s")}";
+            }).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
             AppLog.Error($"AddLibrary {path}", ex);
             ErrorMessage = ex.Message;
             Status = Gallery.Subtitle;
+            CloseLibraryJob(job);
             throw;
         }
-        var existing = Libraries.FirstOrDefault(l => l.RootPath.Equals(info.RootPath, StringComparison.OrdinalIgnoreCase));
-        if (existing is not null)
+        finally
         {
-            Libraries.Remove(existing);
+            _libraryUi.Release();
         }
 
-        Libraries.Add(info);
-        _watcher.Watch(info.RootPath);
-        await Gallery.RefreshAsync();
-        Status = $"{info.FileCount} files";
+        try
+        {
+            await RunThumbBacklogAsync(job, info.RootPath).ConfigureAwait(false);
+        }
+        finally
+        {
+            CloseLibraryJob(job);
+        }
     }
 
     public async Task RemoveLibraryAsync(string path, bool deleteGenerated)
     {
-        _watcher.Unwatch(path);
-        await _libraries.RemoveAsync(path, deleteGenerated);
-        var existing = Libraries.FirstOrDefault(l => l.RootPath.Equals(path, StringComparison.OrdinalIgnoreCase));
-        if (existing is not null)
+        await _libraryUi.WaitAsync().ConfigureAwait(false);
+        try
         {
-            Libraries.Remove(existing);
-        }
+            AbandonLibraryWork(path);
+            _watcher.Unwatch(path);
+            await _libraries.RemoveAsync(path, deleteGenerated).ConfigureAwait(false);
+            await UiThread.RunAsync(() =>
+            {
+                if (string.Equals(_galleryRoot, path, StringComparison.OrdinalIgnoreCase))
+                {
+                    _gallerySection = RailSection.All;
+                    _galleryRoot = null;
+                }
 
-        if (CurrentLibraryRoot?.Equals(path, StringComparison.OrdinalIgnoreCase) == true)
+                if (CurrentSection == RailSection.Directory
+                    && string.Equals(CurrentLibraryRoot, path, StringComparison.OrdinalIgnoreCase))
+                {
+                    Navigate(RailSection.All, null);
+                }
+
+                var existing = Libraries.FirstOrDefault(l => l.RootPath.Equals(path, StringComparison.OrdinalIgnoreCase));
+                if (existing is not null)
+                {
+                    Libraries.Remove(existing);
+                }
+            }).ConfigureAwait(false);
+            await Gallery.RefreshAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
         {
-            Navigate(RailSection.All, null);
+            AppLog.Error("RemoveLibrary", ex);
+            ErrorMessage = ex.Message;
         }
-
-        await Gallery.RefreshAsync();
+        finally
+        {
+            _libraryUi.Release();
+        }
     }
 
     public async Task RescanAsync(string? root = null)
     {
-        Status = "Scanning…";
+        var folder = root is null ? "libraries" : new DirectoryInfo(root).Name;
+        var job = BeginLibraryJob(folder);
+        var indexes = new List<ILibraryIndex>();
+        var runThumbs = true;
+        await _libraryUi.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (root is not null)
+            indexes = root is null
+                ? _libraries.OpenIndexes.ToList()
+                : _libraries.OpenIndexes.Where(i => i.RootPath.Equals(root, StringComparison.OrdinalIgnoreCase)).ToList();
+            foreach (var index in indexes)
             {
-                var index = _libraries.OpenIndexes.FirstOrDefault(i => i.RootPath.Equals(root, StringComparison.OrdinalIgnoreCase));
-                if (index is not null)
+                if (!LibraryJobLive(job))
                 {
-                    await _libraries.ScanAsync(index);
+                    runThumbs = false;
+                    break;
                 }
+
+                await Task.Run(() => _libraries.ScanAsync(index, progress: progress => ReportLibrary(job, progress))).ConfigureAwait(false);
+            }
+
+            if (LibraryJobLive(job))
+            {
+                await UiThread.RunAsync(async () =>
+                {
+                    await RefreshLibraryInfosAsync().ConfigureAwait(true);
+                    await Gallery.RefreshAsync().ConfigureAwait(true);
+                }).ConfigureAwait(false);
             }
             else
             {
-                foreach (var index in _libraries.OpenIndexes.ToList())
-                {
-                    await _libraries.ScanAsync(index);
-                }
+                runThumbs = false;
             }
-
-            await RefreshLibraryInfosAsync();
-            await Gallery.RefreshAsync();
         }
         catch (Exception ex)
         {
             AppLog.Error($"Rescan {root}", ex);
-            ErrorMessage = $"Scan failed: {ex.Message}";
-            Status = Gallery.Subtitle;
+            await UiThread.RunAsync(() =>
+            {
+                ErrorMessage = $"Scan failed: {ex.Message}";
+                Status = Gallery.Subtitle;
+            }).ConfigureAwait(false);
+            runThumbs = false;
         }
+        finally
+        {
+            _libraryUi.Release();
+        }
+
+        try
+        {
+            if (!runThumbs)
+            {
+                return;
+            }
+
+            if (root is not null)
+            {
+                await RunThumbBacklogAsync(job, root).ConfigureAwait(false);
+            }
+            else
+            {
+                foreach (var index in indexes)
+                {
+                    await RunThumbBacklogAsync(job, index.RootPath).ConfigureAwait(false);
+                }
+            }
+        }
+        finally
+        {
+            CloseLibraryJob(job);
+        }
+    }
+
+    private void AbandonLibraryWork(string path)
+    {
+        Thumbs.DropRoot(path);
+        CloseLibraryJob(Volatile.Read(ref _libraryJobId));
+    }
+
+    private bool LibraryJobLive(int jobId) =>
+        jobId == Volatile.Read(ref _libraryJobId) && jobId > Volatile.Read(ref _libraryJobClosed);
+
+    private int BeginLibraryJob(string folder)
+    {
+        var id = Interlocked.Increment(ref _libraryJobId);
+        _lastLibraryReportMs = 0;
+        _lastLibraryPhase = LibraryJobPhase.Counting;
+        void Show()
+        {
+            if (id != _libraryJobId)
+            {
+                return;
+            }
+
+            IsScanning = true;
+            ScanIsDeterminate = false;
+            ScanPercent = 0;
+            ScanMessage = $"Scanning {folder}…";
+        }
+
+        DispatchLibraryUi(Show);
+        return id;
+    }
+
+    private void CloseLibraryJob(int jobId)
+    {
+        if (jobId != Volatile.Read(ref _libraryJobId))
+        {
+            return;
+        }
+
+        if (Interlocked.Exchange(ref _libraryJobClosed, jobId) == jobId)
+        {
+            return;
+        }
+
+        DispatchLibraryUi(() =>
+        {
+            if (jobId != _libraryJobId || _libraryJobClosed != jobId)
+            {
+                return;
+            }
+
+            IsScanning = false;
+            ScanIsDeterminate = false;
+            ScanPercent = 0;
+            ScanMessage = string.Empty;
+        });
+    }
+
+    private void ReportLibrary(int jobId, ScanProgress progress)
+    {
+        if (jobId != Volatile.Read(ref _libraryJobId) || jobId <= Volatile.Read(ref _libraryJobClosed))
+        {
+            return;
+        }
+
+        var now = Environment.TickCount64;
+        var finishedPhase = progress.Total is > 0 && progress.Done >= progress.Total;
+        if (!finishedPhase && progress.Phase == _lastLibraryPhase && now - _lastLibraryReportMs < 250)
+        {
+            return;
+        }
+
+        _lastLibraryReportMs = now;
+        _lastLibraryPhase = progress.Phase;
+        DispatchLibraryUi(() => ApplyLibraryProgress(jobId, progress));
+    }
+
+    private void ApplyLibraryProgress(int jobId, ScanProgress progress)
+    {
+        if (jobId != _libraryJobId || jobId <= _libraryJobClosed)
+        {
+            return;
+        }
+
+        IsScanning = true;
+        var total = progress.Total.GetValueOrDefault();
+        ScanIsDeterminate = progress.Total is > 0;
+        ScanPercent = progress.Total is > 0
+            ? Math.Clamp(100.0 * progress.Done / progress.Total.Value, 0, 100)
+            : 0;
+        ScanMessage = progress.Phase switch
+        {
+            LibraryJobPhase.Counting when progress.Total is null => $"Counting files in {progress.FolderName}…",
+            LibraryJobPhase.Counting => $"Found {progress.Done:N0} files in {progress.FolderName}",
+            LibraryJobPhase.Scanning => $"Scanning {progress.FolderName}… {progress.Done:N0} / {total:N0}",
+            LibraryJobPhase.Indexing => $"Updating index for {progress.FolderName}…",
+            LibraryJobPhase.Thumbnails => $"Thumbnails… {progress.Done:N0} / {total:N0}",
+            _ => ScanMessage
+        };
+    }
+
+    private void DispatchLibraryUi(Action work)
+    {
+        var queue = UiThread.Queue;
+        if (queue is null || queue.HasThreadAccess)
+        {
+            work();
+            return;
+        }
+
+        queue.TryEnqueue(() =>
+        {
+            try
+            {
+                work();
+            }
+            catch (Exception ex)
+            {
+                AppLog.Error("library progress", ex);
+            }
+        });
+    }
+
+    private async Task RunThumbBacklogAsync(int jobId, string root)
+    {
+        if (!LibraryJobLive(jobId))
+        {
+            return;
+        }
+
+        IReadOnlyList<MediaItem> items;
+        try
+        {
+            items = await _libraries.QueryAsync(new MediaQuery
+            {
+                Section = RailSection.Directory,
+                LibraryRoot = root
+            }).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error($"thumb backlog {root}", ex);
+            return;
+        }
+
+        var pending = items.Where(NeedsThumb).ToList();
+        var folder = new DirectoryInfo(root).Name;
+        if (pending.Count == 0)
+        {
+            ReportLibrary(jobId, new ScanProgress(folder, LibraryJobPhase.Thumbnails, 0, 0));
+            return;
+        }
+
+        _thumbJobId = jobId;
+        _thumbDone = 0;
+        _thumbTotal = pending.Count;
+        _thumbFolder = folder;
+        Thumbs.TrackBacklog(pending);
+        ReportLibrary(jobId, new ScanProgress(folder, LibraryJobPhase.Thumbnails, 0, pending.Count));
+        foreach (var item in pending)
+        {
+            if (!LibraryJobLive(jobId))
+            {
+                return;
+            }
+
+            await Thumbs.EnsureAsync(item).ConfigureAwait(false);
+        }
+    }
+
+    private void OnThumbBacklogCompleted()
+    {
+        var jobId = _thumbJobId;
+        var total = _thumbTotal;
+        if (total <= 0 || jobId != Volatile.Read(ref _libraryJobId))
+        {
+            return;
+        }
+
+        var done = Interlocked.Increment(ref _thumbDone);
+        ReportLibrary(jobId, new ScanProgress(_thumbFolder, LibraryJobPhase.Thumbnails, done, total));
+    }
+
+    private static bool NeedsThumb(MediaItem item)
+    {
+        var dest = item.ThumbFullPath;
+        var ready = !string.IsNullOrEmpty(dest) && File.Exists(dest) && new FileInfo(dest).Length > 0;
+        if (!ready)
+        {
+            return true;
+        }
+
+        var source = item.FullPath;
+        if (File.Exists(source) && File.GetLastWriteTimeUtc(source) > File.GetLastWriteTimeUtc(dest!))
+        {
+            return true;
+        }
+
+        return string.IsNullOrEmpty(item.ColorBucket);
     }
 
     public async Task RefreshLibraryInfosAsync()
@@ -373,6 +688,7 @@ public partial class ShellViewModel : ObservableObject
         }
 
         ApplyTheme();
+        ApplyCanvasBackground();
     }
 
     public void ApplyTheme()
@@ -386,7 +702,12 @@ public partial class ShellViewModel : ObservableObject
                 _ => ElementTheme.Default
             };
         }
+
+        (App.Window as MainWindow)?.ApplyCaptionButtons();
     }
+
+    public void ApplyCanvasBackground() =>
+        (App.Window as MainWindow)?.ApplyCanvasBackground();
 
     public bool ShowDirectoryTagging => CurrentSection == RailSection.Directory && CurrentLibraryRoot is not null;
 
@@ -447,6 +768,12 @@ public partial class ShellViewModel : ObservableObject
 
     public async Task EnsureHashesAsync()
     {
+        if (IsTagging)
+        {
+            Status = "Wait until tagging finishes.";
+            return;
+        }
+
         Status = "Hashing files…";
         try
         {
@@ -619,16 +946,61 @@ public partial class ShellViewModel : ObservableObject
 
     private void OnWatchedLibraryChanged(string root)
     {
-        App.DispatcherQueue.TryEnqueue(() => AppLog.Run(() => RescanAsync(root), $"watch rescan {root}"));
+        _ = UiThread.RunAsync(() => WatchRescanAsync(root));
     }
 
-    partial void OnRailExpandedChanged(bool value) => OnPropertyChanged(nameof(RailWidth));
+    private async Task WatchRescanAsync(string root)
+    {
+        lock (_rescanLock)
+        {
+            if (_rescanRunning)
+            {
+                _rescanQueued = root;
+                return;
+            }
+
+            _rescanRunning = true;
+        }
+
+        try
+        {
+            while (true)
+            {
+                await RescanAsync(root).ConfigureAwait(true);
+                lock (_rescanLock)
+                {
+                    if (_rescanQueued is null)
+                    {
+                        _rescanRunning = false;
+                        return;
+                    }
+
+                    root = _rescanQueued;
+                    _rescanQueued = null;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            lock (_rescanLock)
+            {
+                _rescanRunning = false;
+            }
+
+            AppLog.Error($"watch rescan {root}", ex);
+        }
+    }
+
+    partial void OnRailExpandedChanged(bool value)
+    {
+        OnPropertyChanged(nameof(RailWidth));
+        PersistSettings();
+    }
 
     [RelayCommand]
     private void ToggleRail()
     {
         RailExpanded = !RailExpanded;
-        PersistSettings();
     }
 
     [RelayCommand]
@@ -758,6 +1130,7 @@ public partial class ShellViewModel : ObservableObject
         NotifyTaggingState();
         _taggingCts?.Cancel();
         var cts = _taggingCts = new CancellationTokenSource();
+        _hasher.Pause();
         var yieldGpu = ExecutionProviders.WantsDirectMl(Settings.ExecutionProvider);
         var previousHardware = Settings.HardwareAcceleration;
         if (yieldGpu)
@@ -786,6 +1159,8 @@ public partial class ShellViewModel : ObservableObject
             });
             _watcher.Pause();
             Thumbs.PauseHeavyWork();
+            AppLog.Heartbeat(
+                $"Tagging start provider={Settings.ExecutionProvider} models={string.Join(',', enabled.Select(e => e.Id))} hasher paused=true");
             TaggingRunResult result;
             try
             {
@@ -818,6 +1193,7 @@ public partial class ShellViewModel : ObservableObject
         }
         finally
         {
+            _hasher.Resume();
             if (yieldGpu)
             {
                 Settings.HardwareAcceleration = previousHardware;

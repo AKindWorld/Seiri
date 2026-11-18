@@ -1,8 +1,10 @@
+using System.Collections.Specialized;
 using System.Runtime.InteropServices;
 using Microsoft.UI;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
@@ -33,13 +35,17 @@ public sealed partial class MainWindow : Window
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(AppTitleBar);
         AppWindow.SetIcon("Assets/AppIcon.ico");
-        AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Standard;
+        ApplyCaptionButtons();
         AddAccelerators();
+        ViewModel.Libraries.CollectionChanged += OnLibrariesChanged;
+        ViewModel.PropertyChanged += OnViewModelPropertyChanged;
+        RootGrid.Loaded += OnWindowLoaded;
+        AppTitleBar.Loaded += (_, _) => StampPaneToggleAutomation();
 
         RestorePlacement();
         AppWindow.Changed += OnAppWindowChanged;
 
-        RootGrid.SizeChanged += (_, _) => PositionSuggestPanel();
+        RootGrid.SizeChanged += OnRootSizeChanged;
         GallerySearch.SizeChanged += (_, _) => PositionSuggestPanel();
         AppTitleBar.SizeChanged += (_, _) => PositionSuggestPanel();
         SearchSuggestLayer.SizeChanged += (_, _) => PositionSuggestPanel();
@@ -119,10 +125,345 @@ public sealed partial class MainWindow : Window
     public static HorizontalAlignment RailAlign(bool expanded) =>
         expanded ? HorizontalAlignment.Left : HorizontalAlignment.Center;
 
-    private void OnRailToggleClick(object sender, RoutedEventArgs e)
+    private const double PaneInlineMinWidth = 1000;
+
+    private bool _paneSync;
+    private bool _paneToggleStamped;
+    private int _paneToggleStampTries;
+
+    private void OnWindowLoaded(object sender, RoutedEventArgs e)
+    {
+        RebuildLibraryNavItems();
+        SyncNavSelection();
+        SyncContentFrame();
+        StampPaneToggleAutomation();
+        ApplyPaneMode();
+        ApplyCanvasBackground();
+        ApplyCaptionButtons();
+    }
+
+    private void OnRootSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        PositionSuggestPanel();
+        ApplyPaneMode();
+    }
+
+    public void ApplyCaptionButtons()
+    {
+        var caption = AppWindow.TitleBar;
+        caption.PreferredHeightOption = TitleBarHeightOption.Tall;
+        caption.ButtonBackgroundColor = Colors.Transparent;
+        caption.ButtonInactiveBackgroundColor = Colors.Transparent;
+        var dark = RootGrid.ActualTheme == ElementTheme.Dark
+            || (RootGrid.ActualTheme == ElementTheme.Default
+                && Application.Current.RequestedTheme == ApplicationTheme.Dark);
+        var hover = dark
+            ? Windows.UI.Color.FromArgb(0x18, 255, 255, 255)
+            : Windows.UI.Color.FromArgb(0x09, 0, 0, 0);
+        var pressed = dark
+            ? Windows.UI.Color.FromArgb(0x28, 255, 255, 255)
+            : Windows.UI.Color.FromArgb(0x12, 0, 0, 0);
+        caption.ButtonHoverBackgroundColor = hover;
+        caption.ButtonPressedBackgroundColor = pressed;
+        caption.ButtonForegroundColor = dark
+            ? Windows.UI.Color.FromArgb(255, 255, 255, 255)
+            : Windows.UI.Color.FromArgb(255, 32, 32, 32);
+        caption.ButtonInactiveForegroundColor = dark
+            ? Windows.UI.Color.FromArgb(255, 158, 158, 158)
+            : Windows.UI.Color.FromArgb(255, 96, 96, 96);
+        caption.ButtonHoverForegroundColor = caption.ButtonForegroundColor;
+        caption.ButtonPressedForegroundColor = caption.ButtonForegroundColor;
+    }
+
+    public void ApplyCanvasBackground()
+    {
+        if (CanvasHost is null)
+        {
+            return;
+        }
+
+        var hex = ViewModel.Settings.CanvasBackground?.Trim() ?? "";
+        if (hex.Length == 0)
+        {
+            CanvasHost.Background = (Brush)Application.Current.Resources["LayerFillColorDefaultBrush"];
+            return;
+        }
+
+        if (!hex.StartsWith('#'))
+        {
+            hex = "#" + hex;
+        }
+
+        try
+        {
+            var body = hex[1..];
+            byte r, g, b;
+            if (body.Length == 6)
+            {
+                r = Convert.ToByte(body[..2], 16);
+                g = Convert.ToByte(body[2..4], 16);
+                b = Convert.ToByte(body[4..6], 16);
+            }
+            else
+            {
+                CanvasHost.Background = (Brush)Application.Current.Resources["LayerFillColorDefaultBrush"];
+                return;
+            }
+
+            CanvasHost.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(255, r, g, b));
+        }
+        catch
+        {
+            CanvasHost.Background = (Brush)Application.Current.Resources["LayerFillColorDefaultBrush"];
+        }
+    }
+
+    private double WindowWidthDips()
+    {
+        if (RootGrid.ActualWidth > 1)
+        {
+            return RootGrid.ActualWidth;
+        }
+
+        return AppWindow.Size.Width;
+    }
+
+    private void ApplyPaneMode()
+    {
+        if (NavView is null || _paneSync)
+        {
+            return;
+        }
+
+        var width = WindowWidthDips();
+        if (width <= 0)
+        {
+            return;
+        }
+
+        var wide = width >= PaneInlineMinWidth;
+        var expanded = ViewModel.RailExpanded;
+        var mode = wide && expanded
+            ? NavigationViewPaneDisplayMode.Left
+            : NavigationViewPaneDisplayMode.LeftCompact;
+        var open = expanded;
+
+        if (NavView.PaneDisplayMode == mode && NavView.IsPaneOpen == open)
+        {
+            return;
+        }
+
+        _paneSync = true;
+        try
+        {
+            if (mode == NavigationViewPaneDisplayMode.Left)
+            {
+                NavView.PaneDisplayMode = NavigationViewPaneDisplayMode.Left;
+                NavView.IsPaneOpen = true;
+            }
+            else
+            {
+                NavView.IsPaneOpen = open;
+                NavView.PaneDisplayMode = NavigationViewPaneDisplayMode.LeftCompact;
+            }
+        }
+        finally
+        {
+            _paneSync = false;
+        }
+    }
+
+    private void OnPaneToggleRequested(TitleBar sender, object args)
     {
         ViewModel.Gallery.CloseSuggestions();
-        ViewModel.ToggleRailCommand.Execute(null);
+        ViewModel.RailExpanded = !ViewModel.RailExpanded;
+        ApplyPaneMode();
+    }
+
+    private void StampPaneToggleAutomation()
+    {
+        if (_paneToggleStamped || AppTitleBar is null)
+        {
+            return;
+        }
+
+        AppTitleBar.ApplyTemplate();
+        var toggle = AppTitleBar.FindName("PART_PaneToggleButton") as FrameworkElement
+            ?? FindNamedDescendant(AppTitleBar, "PART_PaneToggleButton");
+        if (toggle is null)
+        {
+            if (_paneToggleStampTries++ < 8)
+            {
+                DispatcherQueue.TryEnqueue(StampPaneToggleAutomation);
+            }
+
+            return;
+        }
+
+        AutomationProperties.SetAutomationId(toggle, "BtnRailToggle");
+        AutomationProperties.SetName(toggle, "Navigation");
+        _paneToggleStamped = true;
+    }
+
+    private static FrameworkElement? FindNamedDescendant(DependencyObject root, string name)
+    {
+        var count = VisualTreeHelper.GetChildrenCount(root);
+        for (var i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is FrameworkElement match && match.Name == name)
+            {
+                return match;
+            }
+
+            var nested = FindNamedDescendant(child, name);
+            if (nested is not null)
+            {
+                return nested;
+            }
+        }
+
+        return null;
+    }
+
+    private void OnViewModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(ShellViewModel.ShowGallery)
+            or nameof(ShellViewModel.ShowTagsPage)
+            or nameof(ShellViewModel.IsSettingsOpen))
+        {
+            SyncContentFrame();
+        }
+
+        if (e.PropertyName is nameof(ShellViewModel.CurrentSection)
+            or nameof(ShellViewModel.CurrentLibraryRoot)
+            or nameof(ShellViewModel.IsSettingsOpen))
+        {
+            SyncNavSelection();
+        }
+    }
+
+    private bool _rebuildingNav;
+
+    private void OnLibrariesChanged(object? sender, NotifyCollectionChangedEventArgs e) =>
+        RebuildLibraryNavItems();
+
+    private void RebuildLibraryNavItems()
+    {
+        if (_rebuildingNav || NavView is null)
+        {
+            return;
+        }
+
+        _rebuildingNav = true;
+        try
+        {
+            // Deleting the selected folder item fail-fasts NavigationView (0xc000027b).
+            // The first five entries are All, Favorites, Tagging, Tags, and the separator.
+            if (NavView.SelectedItem is NavigationViewItem selected
+                && NavView.MenuItems.IndexOf(selected) >= 5)
+            {
+                NavView.SelectedItem = null;
+            }
+
+            while (NavView.MenuItems.Count > 5)
+            {
+                NavView.MenuItems.RemoveAt(NavView.MenuItems.Count - 1);
+            }
+
+            foreach (var lib in ViewModel.Libraries)
+            {
+                var item = new NavigationViewItem
+                {
+                    Content = lib.DisplayName,
+                    Tag = lib.RootPath,
+                    Icon = new FontIcon { Glyph = "\uE8B7" }
+                };
+                ToolTipService.SetToolTip(item, lib.RootPath);
+                NavView.MenuItems.Add(item);
+            }
+
+            SyncNavSelection();
+        }
+        finally
+        {
+            _rebuildingNav = false;
+        }
+    }
+
+    private void SyncNavSelection()
+    {
+        object? selected = null;
+        foreach (var raw in NavView.MenuItems)
+        {
+            if (raw is not NavigationViewItem item || item.Tag is not string tag)
+            {
+                continue;
+            }
+
+            var match = ViewModel.CurrentSection switch
+            {
+                RailSection.All => tag == "All",
+                RailSection.Favorites => tag == "Favorites",
+                RailSection.Tagging => tag == "Tagging",
+                RailSection.Tags => tag == "Tags",
+                RailSection.Directory => tag.Equals(ViewModel.CurrentLibraryRoot, StringComparison.OrdinalIgnoreCase),
+                _ => false
+            };
+            if (match)
+            {
+                selected = item;
+                break;
+            }
+        }
+
+        if (selected is not null && !ViewModel.IsSettingsOpen)
+        {
+            NavView.SelectedItem = selected;
+        }
+    }
+
+    private void SyncContentFrame()
+    {
+        var target = ViewModel.IsSettingsOpen
+            ? typeof(Views.SettingsPage)
+            : ViewModel.ShowTagsPage
+                ? typeof(Views.TagsPage)
+                : typeof(Views.GalleryPage);
+        if (ContentFrame.Content?.GetType() == target)
+        {
+            return;
+        }
+
+        ContentFrame.Navigate(target);
+    }
+
+    private void OnNavItemInvoked(NavigationView sender, NavigationViewItemInvokedEventArgs args)
+    {
+        ViewModel.Gallery.CloseSuggestions();
+        if (args.InvokedItemContainer is not NavigationViewItem { Tag: string tag })
+        {
+            return;
+        }
+
+        switch (tag)
+        {
+            case "All":
+                ViewModel.Navigate(RailSection.All, null);
+                break;
+            case "Favorites":
+                ViewModel.Navigate(RailSection.Favorites, null);
+                break;
+            case "Tagging":
+                ViewModel.Navigate(RailSection.Tagging, null);
+                break;
+            case "Tags":
+                ViewModel.Navigate(RailSection.Tags, null);
+                break;
+            default:
+                ViewModel.Navigate(RailSection.Directory, tag);
+                break;
+        }
     }
 
     private void OnBackRequested(TitleBar sender, object args)
@@ -166,22 +507,6 @@ public sealed partial class MainWindow : Window
         if (suggestion.Kind == "prefix")
         {
             GallerySearch.FocusQuery();
-        }
-    }
-
-    private void OnNavAll(object sender, RoutedEventArgs e) => ViewModel.Navigate(RailSection.All, null);
-
-    private void OnNavFavorites(object sender, RoutedEventArgs e) => ViewModel.Navigate(RailSection.Favorites, null);
-
-    private void OnNavTagging(object sender, RoutedEventArgs e) => ViewModel.Navigate(RailSection.Tagging, null);
-
-    private void OnNavTags(object sender, RoutedEventArgs e) => ViewModel.Navigate(RailSection.Tags, null);
-
-    private void OnLibraryButtonClick(object sender, RoutedEventArgs e)
-    {
-        if (sender is FrameworkElement { Tag: string path })
-        {
-            ViewModel.Navigate(RailSection.Directory, path);
         }
     }
 
@@ -379,6 +704,8 @@ public sealed partial class MainWindow : Window
 
     private void OnClosed(object sender, WindowEventArgs args)
     {
+        ViewModel.Libraries.CollectionChanged -= OnLibrariesChanged;
+        ViewModel.PropertyChanged -= OnViewModelPropertyChanged;
         CapturePlacement();
         ViewModel.PersistSettings();
     }

@@ -9,8 +9,8 @@ public sealed class MediaItem
     public string Ext { get; init; } = string.Empty;
     public MediaKind Kind { get; init; }
     public long ByteSize { get; init; }
-    public int? Width { get; init; }
-    public int? Height { get; init; }
+    public int? Width { get; set; }
+    public int? Height { get; set; }
     public long? DurationMs { get; init; }
     public string? ContentHash { get; init; }
     public DateTimeOffset MtimeUtc { get; init; }

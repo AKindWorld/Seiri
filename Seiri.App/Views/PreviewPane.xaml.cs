@@ -432,7 +432,10 @@ public sealed partial class PreviewPane : UserControl
         sender.Text = string.Empty;
     }
 
-    private async Task LoadPreviewMediaAsync()
+    private Task LoadPreviewMediaAsync() =>
+        UiThread.RunAsync(LoadPreviewMediaOnUiAsync);
+
+    private async Task LoadPreviewMediaOnUiAsync()
     {
         StopPreviewPlayer();
         var item = Gallery.SelectedItem;

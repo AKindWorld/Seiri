@@ -73,6 +73,8 @@ public static class ImageResize
 
         var xRatio = sw / (double)dw;
         var yRatio = sh / (double)dh;
+        Span<float> col = stackalloc float[4];
+        Span<float> row = stackalloc float[4];
         for (var y = 0; y < dh; y++)
         {
             var sy = (y + 0.5) * yRatio - 0.5;
@@ -85,10 +87,8 @@ public static class ImageResize
                 var fx = (float)(sx - x0);
                 for (var c = 0; c < 3; c++)
                 {
-                    var col = new float[4];
                     for (var ky = 0; ky < 4; ky++)
                     {
-                        var row = new float[4];
                         var iy = y0 + ky - 1;
                         for (var kx = 0; kx < 4; kx++)
                         {

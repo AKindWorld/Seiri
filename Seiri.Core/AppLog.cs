@@ -87,7 +87,7 @@ public static class AppLog
     {
         try
         {
-            await work().ConfigureAwait(false);
+            await work().ConfigureAwait(true);
         }
         catch (OperationCanceledException)
         {

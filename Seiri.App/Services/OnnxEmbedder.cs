@@ -4,6 +4,7 @@ using Seiri.Core.Contracts;
 using Seiri.Core.Models;
 using Seiri.Core.Tagging;
 using Seiri.Infrastructure;
+using Seiri.Onnx;
 
 namespace Seiri.Services;
 
@@ -56,7 +57,10 @@ public sealed class OnnxEmbedder : IAsyncDisposable
                     throw new InvalidOperationException($"Model '{_entry.Id}' returned no outputs.");
                 }
 
-                return ReadEmbedding(results[0].GetTensorDataAsSpan<float>());
+                var span = results[0].GetTensorDataAsSpan<float>();
+                var copy = new float[span.Length];
+                span.CopyTo(copy);
+                return ReadEmbedding(copy);
             }, cancellationToken).ConfigureAwait(false);
         }
         finally

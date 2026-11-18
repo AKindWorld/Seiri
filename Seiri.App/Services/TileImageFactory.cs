@@ -7,24 +7,49 @@ namespace Seiri.Services;
 
 public static class TileImageFactory
 {
-    public static async Task<ImageSource?> CreateAsync(string path, int decodeWidth, bool hardware)
+    public static Task<ImageSource?> CreateAsync(string path, int decodeWidth, bool hardware)
     {
         if (string.IsNullOrEmpty(path) || !File.Exists(path))
         {
-            return null;
+            return Task.FromResult<ImageSource?>(null);
         }
 
+        decodeWidth = Math.Clamp(decodeWidth, 64, 512);
+        return UiThread.RunAsync(() => CreateOnUiAsync(path, decodeWidth, hardware));
+    }
+
+    private static async Task<ImageSource?> CreateOnUiAsync(string path, int decodeWidth, bool hardware)
+    {
         try
         {
-        decodeWidth = Math.Clamp(decodeWidth, 64, 512);
-        if (hardware)
-        {
-            var image = new BitmapImage();
-            image.DecodePixelWidth = decodeWidth;
-            image.UriSource = new Uri(path);
-            return image;
-        }
+            if (hardware)
+            {
+                var image = new BitmapImage { DecodePixelWidth = decodeWidth };
+                var storage = await StorageFile.GetFileFromPathAsync(path);
+                using var winrt = await storage.OpenReadAsync();
+                await image.SetSourceAsync(winrt);
+                return image;
+            }
 
+            var software = await ImagingWorker.RunAsync(() => DecodeSoftwareAsync(path, decodeWidth))
+                .ConfigureAwait(true);
+            if (software is null)
+            {
+                return null;
+            }
+
+            var source = new SoftwareBitmapSource();
+            await source.SetBitmapAsync(software);
+            return source;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    private static async Task<SoftwareBitmap?> DecodeSoftwareAsync(string path, int decodeWidth)
+    {
         var file = await StorageFile.GetFileFromPathAsync(path);
         using var stream = await file.OpenReadAsync();
         var decoder = await BitmapDecoder.CreateAsync(stream);
@@ -33,7 +58,7 @@ public static class TileImageFactory
         var scale = Math.Min(1, decodeWidth / (double)Math.Max(1, w));
         var sw = Math.Max(1u, (uint)Math.Round(w * scale));
         var sh = Math.Max(1u, (uint)Math.Round(h * scale));
-        var software = await decoder.GetSoftwareBitmapAsync(
+        return await decoder.GetSoftwareBitmapAsync(
             BitmapPixelFormat.Bgra8,
             BitmapAlphaMode.Premultiplied,
             new BitmapTransform
@@ -42,15 +67,7 @@ public static class TileImageFactory
                 ScaledHeight = sh,
                 InterpolationMode = BitmapInterpolationMode.Fant
             },
-            ExifOrientationMode.RespectExifOrientation,
+            ExifOrientationMode.IgnoreExifOrientation,
             ColorManagementMode.DoNotColorManage);
-        var source = new SoftwareBitmapSource();
-        await source.SetBitmapAsync(software);
-        return source;
-        }
-        catch (Exception)
-        {
-            return null;
-        }
     }
 }

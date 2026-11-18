@@ -60,5 +60,6 @@ references/
 screenshots/
 *.ps1
 *.bat
+*.json
 *.md
 test-library/

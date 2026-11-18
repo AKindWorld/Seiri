@@ -30,6 +30,7 @@ public sealed partial class GalleryPage : Page
     public GalleryPage()
     {
         InitializeComponent();
+        NavigationCacheMode = Microsoft.UI.Xaml.Navigation.NavigationCacheMode.Required;
         DataContext = this;
         Loaded += (_, _) =>
         {
@@ -118,32 +119,36 @@ public sealed partial class GalleryPage : Page
         }
     }
 
-    public static Visibility EmptyVis(bool isEmpty, bool hasLibraries, bool loading) =>
-        isEmpty && !hasLibraries && !loading ? Visibility.Visible : Visibility.Collapsed;
-
-    public static Visibility NoMatchVis(bool isEmpty, bool hasLibraries, bool loading) =>
-        isEmpty && hasLibraries && !loading ? Visibility.Visible : Visibility.Collapsed;
+    public static Visibility EmptyOverlayVis(bool isEmpty, bool loading, bool scanning) =>
+        isEmpty && !loading && !scanning ? Visibility.Visible : Visibility.Collapsed;
 
     public static Visibility BoolVis(bool value) =>
         value ? Visibility.Visible : Visibility.Collapsed;
 
+    public static Visibility InvertBoolVis(bool value) =>
+        value ? Visibility.Collapsed : Visibility.Visible;
+
+    public static bool Not(bool value) => !value;
+
+    public static Visibility LoadingRingVis(bool loading, bool scanning) =>
+        loading && !scanning ? Visibility.Visible : Visibility.Collapsed;
+
     public static Visibility GalleryVis(bool empty) =>
         empty ? Visibility.Collapsed : Visibility.Visible;
 
-    public static string EmptyMatchTitle(bool tagging, TaggedFilter filter)
+    public static string KindGlyph(MediaKindFilter kind) => kind switch
     {
-        if (tagging && filter == TaggedFilter.Failed)
-        {
-            return "No failed images";
-        }
+        MediaKindFilter.Images => "\uE8B9",
+        MediaKindFilter.Videos => "\uE714",
+        _ => "\uE91B"
+    };
 
-        if (tagging && filter == TaggedFilter.Untagged)
-        {
-            return "Everything is tagged";
-        }
-
-        return "No items match";
-    }
+    public static string LayoutGlyph(GalleryLayoutMode layout) => layout switch
+    {
+        GalleryLayoutMode.Masonry => "\uE8A9",
+        GalleryLayoutMode.River => "\uE8F3",
+        _ => "\uF0E2"
+    };
 
     public static bool Match(MediaKindFilter value, string name) =>
         string.Equals(value.ToString(), name, StringComparison.Ordinal);
@@ -204,6 +209,22 @@ public sealed partial class GalleryPage : Page
         if (sender is TextBox box)
         {
             Gallery.FilterCharacterNeedle = box.Text;
+        }
+    }
+
+    private void OnExtensionNeedle(object sender, TextChangedEventArgs e)
+    {
+        if (sender is TextBox box)
+        {
+            Gallery.FilterExtensionNeedle = box.Text;
+        }
+    }
+
+    private void OnFolderNeedle(object sender, TextChangedEventArgs e)
+    {
+        if (sender is TextBox box)
+        {
+            Gallery.FilterFolderNeedle = box.Text;
         }
     }
 

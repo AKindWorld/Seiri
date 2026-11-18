@@ -23,9 +23,11 @@
         <TitleBar
             x:Name="AppTitleBar"
             Title="Seiri"
+            MinHeight="48"
             IsBackButtonVisible="{x:Bind ViewModel.IsSettingsOpen, Mode=OneWay}"
-            IsPaneToggleButtonVisible="False"
-            BackRequested="OnBackRequested">
+            IsPaneToggleButtonVisible="True"
+            BackRequested="OnBackRequested"
+            PaneToggleRequested="OnPaneToggleRequested">
             <TitleBar.Resources>
                 <HorizontalAlignment x:Key="TitleBarContentHorizontalAlignment">Stretch</HorizontalAlignment>
             </TitleBar.Resources>
@@ -64,215 +66,88 @@
             </TitleBar.RightHeader>
         </TitleBar>
 
-        <Grid Grid.Row="1">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="Auto" />
-            </Grid.ColumnDefinitions>
-
-            <Border
-                x:Name="Rail"
-                Width="{x:Bind ViewModel.RailWidth, Mode=OneWay}"
-                Background="{ThemeResource RailBackgroundBrush}"
-                Padding="4,4">
-                <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
-                    <StackPanel Spacing="2">
-                        <Button
-                            AutomationProperties.AutomationId="BtnRailToggle"
-                            AutomationProperties.Name="Navigation"
-                            Width="40"
-                            MinWidth="40"
-                            HorizontalAlignment="Left"
-                            Style="{StaticResource RailButtonStyle}"
-                            Click="OnRailToggleClick"
-                            ToolTipService.ToolTip="Navigation">
-                            <Grid>
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="40" />
-                                    <ColumnDefinition Width="*" />
-                                </Grid.ColumnDefinitions>
-                                <FontIcon
-                                    HorizontalAlignment="Center"
-                                    VerticalAlignment="Center"
-                                    Glyph="&#xE700;" />
-                            </Grid>
-                        </Button>
-                        <Button
-                            AutomationProperties.AutomationId="NavAll"
-                            Style="{StaticResource RailButtonStyle}"
-                            Click="OnNavAll"
-                            ToolTipService.ToolTip="All media">
-                            <Grid>
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="40" />
-                                    <ColumnDefinition Width="*" />
-                                </Grid.ColumnDefinitions>
-                                <Border
-                                    Width="36"
-                                    Height="36"
-                                    HorizontalAlignment="Center"
-                                    VerticalAlignment="Center"
-                                    Background="{x:Bind local:MainWindow.NavPill(ViewModel.CurrentSection, 0), Mode=OneWay}"
-                                    CornerRadius="4" />
-                                <FontIcon
-                                    HorizontalAlignment="Center"
-                                    VerticalAlignment="Center"
-                                    Glyph="&#xE91B;" />
-                                <TextBlock
-                                    Grid.Column="1"
-                                    Margin="0,0,12,0"
-                                    VerticalAlignment="Center"
-                                    Text="All media"
-                                    Visibility="{x:Bind local:MainWindow.BoolToVis(ViewModel.RailExpanded), Mode=OneWay}" />
-                            </Grid>
-                        </Button>
-                        <Button
-                            AutomationProperties.AutomationId="NavFavorites"
-                            Style="{StaticResource RailButtonStyle}"
-                            Click="OnNavFavorites"
-                            ToolTipService.ToolTip="Favorites">
-                            <Grid>
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="40" />
-                                    <ColumnDefinition Width="*" />
-                                </Grid.ColumnDefinitions>
-                                <Border
-                                    Width="36"
-                                    Height="36"
-                                    HorizontalAlignment="Center"
-                                    VerticalAlignment="Center"
-                                    Background="{x:Bind local:MainWindow.NavPill(ViewModel.CurrentSection, 1), Mode=OneWay}"
-                                    CornerRadius="4" />
-                                <FontIcon
-                                    HorizontalAlignment="Center"
-                                    VerticalAlignment="Center"
-                                    Glyph="&#xEB52;" />
-                                <TextBlock
-                                    Grid.Column="1"
-                                    Margin="0,0,12,0"
-                                    VerticalAlignment="Center"
-                                    Text="Favorites"
-                                    Visibility="{x:Bind local:MainWindow.BoolToVis(ViewModel.RailExpanded), Mode=OneWay}" />
-                            </Grid>
-                        </Button>
-                        <Button
-                            AutomationProperties.AutomationId="NavTagging"
-                            Style="{StaticResource RailButtonStyle}"
-                            Click="OnNavTagging"
-                            ToolTipService.ToolTip="Tagging">
-                            <Grid>
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="40" />
-                                    <ColumnDefinition Width="*" />
-                                </Grid.ColumnDefinitions>
-                                <Border
-                                    Width="36"
-                                    Height="36"
-                                    HorizontalAlignment="Center"
-                                    VerticalAlignment="Center"
-                                    Background="{x:Bind local:MainWindow.NavPill(ViewModel.CurrentSection, 2), Mode=OneWay}"
-                                    CornerRadius="4" />
-                                <FontIcon
-                                    HorizontalAlignment="Center"
-                                    VerticalAlignment="Center"
-                                    Glyph="&#xE8EC;" />
-                                <TextBlock
-                                    Grid.Column="1"
-                                    Margin="0,0,12,0"
-                                    VerticalAlignment="Center"
-                                    Text="Tagging"
-                                    Visibility="{x:Bind local:MainWindow.BoolToVis(ViewModel.RailExpanded), Mode=OneWay}" />
-                            </Grid>
-                        </Button>
-                        <Button
-                            AutomationProperties.AutomationId="NavTags"
-                            Style="{StaticResource RailButtonStyle}"
-                            Click="OnNavTags"
-                            ToolTipService.ToolTip="Tags">
-                            <Grid>
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="40" />
-                                    <ColumnDefinition Width="*" />
-                                </Grid.ColumnDefinitions>
-                                <Border
-                                    Width="36"
-                                    Height="36"
-                                    HorizontalAlignment="Center"
-                                    VerticalAlignment="Center"
-                                    Background="{x:Bind local:MainWindow.NavPill(ViewModel.CurrentSection, 3), Mode=OneWay}"
-                                    CornerRadius="4" />
-                                <FontIcon
-                                    HorizontalAlignment="Center"
-                                    VerticalAlignment="Center"
-                                    Glyph="&#xE8A1;" />
-                                <TextBlock
-                                    Grid.Column="1"
-                                    Margin="0,0,12,0"
-                                    VerticalAlignment="Center"
-                                    Text="Tags"
-                                    Visibility="{x:Bind local:MainWindow.BoolToVis(ViewModel.RailExpanded), Mode=OneWay}" />
-                            </Grid>
-                        </Button>
-
-                        <MenuFlyoutSeparator Margin="8,8" />
-
-                        <ItemsRepeater ItemsSource="{x:Bind ViewModel.Libraries, Mode=OneWay}">
-                            <ItemsRepeater.Layout>
-                                <StackLayout Spacing="2" />
-                            </ItemsRepeater.Layout>
-                            <ItemsRepeater.ItemTemplate>
-                                <DataTemplate x:DataType="models:LibraryInfo">
-                                    <Button
-                                        Style="{StaticResource RailButtonStyle}"
-                                        Click="OnLibraryButtonClick"
-                                        Tag="{x:Bind RootPath}"
-                                        ToolTipService.ToolTip="{x:Bind RootPath}">
-                                        <Grid>
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="40" />
-                                                <ColumnDefinition Width="*" />
-                                            </Grid.ColumnDefinitions>
-                                            <FontIcon
-                                                HorizontalAlignment="Center"
-                                                VerticalAlignment="Center"
-                                                Glyph="&#xE8B7;" />
-                                            <TextBlock
-                                                Grid.Column="1"
-                                                Margin="0,0,12,0"
-                                                VerticalAlignment="Center"
-                                                Text="{x:Bind DisplayName}"
-                                                Visibility="{Binding DataContext.RailExpanded, ElementName=RootGrid, Converter={StaticResource BoolToVisibilityConverter}}" />
-                                        </Grid>
-                                    </Button>
-                                </DataTemplate>
-                            </ItemsRepeater.ItemTemplate>
-                        </ItemsRepeater>
-                    </StackPanel>
-                </ScrollViewer>
-            </Border>
-
-            <views:GalleryPage
-                x:Name="GalleryHost"
-                Grid.Column="1"
-                Visibility="{x:Bind local:MainWindow.BoolToVis(ViewModel.ShowGallery), Mode=OneWay}" />
-
-            <views:TagsPage
-                Grid.Column="1"
-                Visibility="{x:Bind local:MainWindow.BoolToVis(ViewModel.ShowTagsPage), Mode=OneWay}" />
-
-            <views:SettingsPage
-                x:Name="SettingsHost"
-                Grid.Column="1"
-                Visibility="{x:Bind local:MainWindow.BoolToVis(ViewModel.IsSettingsOpen), Mode=OneWay}" />
-
-            <views:PreviewPane
-                x:Name="PreviewHost"
-                Grid.Column="2"
-                Width="320"
-                VerticalAlignment="Stretch"
-                Visibility="{x:Bind local:MainWindow.PreviewVis(ViewModel.IsPreviewOpen, ViewModel.IsSettingsOpen, ViewModel.ShowTagsPage), Mode=OneWay}" />
-        </Grid>
+        <NavigationView
+            x:Name="NavView"
+            Grid.Row="1"
+            CompactPaneLength="48"
+            IsBackButtonVisible="Collapsed"
+            IsPaneOpen="False"
+            IsPaneToggleButtonVisible="False"
+            IsSettingsVisible="False"
+            IsTitleBarAutoPaddingEnabled="False"
+            ItemInvoked="OnNavItemInvoked"
+            OpenPaneLength="240"
+            PaneDisplayMode="LeftCompact">
+            <NavigationView.MenuItems>
+                <NavigationViewItem
+                    AutomationProperties.AutomationId="NavAll"
+                    Content="All media"
+                    Tag="All"
+                    ToolTipService.ToolTip="All media">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE91B;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem
+                    AutomationProperties.AutomationId="NavFavorites"
+                    Content="Favorites"
+                    Tag="Favorites"
+                    ToolTipService.ToolTip="Favorites">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xEB52;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem
+                    AutomationProperties.AutomationId="NavTagging"
+                    Content="Tagging"
+                    Tag="Tagging"
+                    ToolTipService.ToolTip="Tagging">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE8EC;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem
+                    AutomationProperties.AutomationId="NavTags"
+                    Content="Tags"
+                    Tag="Tags"
+                    ToolTipService.ToolTip="Tags">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE8A1;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItemSeparator />
+            </NavigationView.MenuItems>
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <Border
+                    x:Name="CanvasHost"
+                    Background="{ThemeResource LayerFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1,0,0,0">
+                    <Frame
+                        x:Name="ContentFrame">
+                        <Frame.ContentTransitions>
+                            <TransitionCollection>
+                                <NavigationThemeTransition>
+                                    <NavigationThemeTransition.DefaultNavigationTransitionInfo>
+                                        <EntranceNavigationTransitionInfo />
+                                    </NavigationThemeTransition.DefaultNavigationTransitionInfo>
+                                </NavigationThemeTransition>
+                            </TransitionCollection>
+                        </Frame.ContentTransitions>
+                    </Frame>
+                </Border>
+                <views:PreviewPane
+                    x:Name="PreviewHost"
+                    Grid.Column="1"
+                    Width="320"
+                    VerticalAlignment="Stretch"
+                    Visibility="{x:Bind local:MainWindow.PreviewVis(ViewModel.IsPreviewOpen, ViewModel.IsSettingsOpen, ViewModel.ShowTagsPage), Mode=OneWay}" />
+            </Grid>
+        </NavigationView>
 
         <Grid
             x:Name="SearchSuggestLayer"

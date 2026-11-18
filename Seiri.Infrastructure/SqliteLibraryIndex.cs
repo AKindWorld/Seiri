@@ -78,7 +78,7 @@ public sealed class SqliteLibraryIndex : ILibraryIndex
               source       TEXT NOT NULL,
               model_id     TEXT,
               confidence   REAL,
-              PRIMARY KEY (media_id, tag_id, source)
+              PRIMARY KEY (media_id, tag_id)
             );
             CREATE INDEX IF NOT EXISTS ix_media_taken ON media(taken_at);
             CREATE INDEX IF NOT EXISTS ix_media_kind ON media(kind);
@@ -96,7 +96,16 @@ public sealed class SqliteLibraryIndex : ILibraryIndex
         await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         await EnsureColumnAsync("media", "tag_error", "TEXT", cancellationToken).ConfigureAwait(false);
         await EnsureColumnAsync("media", "color_bucket", "TEXT", cancellationToken).ConfigureAwait(false);
-        await SetMetaAsync("schema_version", "4", cancellationToken).ConfigureAwait(false);
+        await MigrateMediaTagsPrimaryKeyIfNeededAsync(cancellationToken).ConfigureAwait(false);
+        var versionText = await GetMetaAsync("schema_version", cancellationToken).ConfigureAwait(false);
+        var version = int.TryParse(versionText, out var parsedVersion) ? parsedVersion : 0;
+        if (version < 5)
+        {
+            await StripRatingTagLinksAsync(cancellationToken).ConfigureAwait(false);
+            await RecalcUseCountsCoreAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        await SetMetaAsync("schema_version", "5", cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -104,11 +113,12 @@ public sealed class SqliteLibraryIndex : ILibraryIndex
         }
     }
 
-    public async Task UpsertMediaAsync(IReadOnlyList<MediaItem> items, CancellationToken cancellationToken = default)
+    public async Task<bool> UpsertMediaAsync(IReadOnlyList<MediaItem> items, CancellationToken cancellationToken = default)
     {
         await _mutex.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+        var tagsChanged = false;
         await using var tx = await _connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         foreach (var item in items)
         {
@@ -127,8 +137,8 @@ public sealed class SqliteLibraryIndex : ILibraryIndex
                   ext = excluded.ext,
                   kind = excluded.kind,
                   byte_size = excluded.byte_size,
-                  width = COALESCE(excluded.width, width),
-                  height = COALESCE(excluded.height, height),
+                  width = COALESCE(excluded.width, media.width),
+                  height = COALESCE(excluded.height, media.height),
                   mtime_utc = excluded.mtime_utc,
                   sidecar_rel = excluded.sidecar_rel,
                   thumb_rel = excluded.thumb_rel,
@@ -161,22 +171,20 @@ public sealed class SqliteLibraryIndex : ILibraryIndex
             cmd.Parameters.AddWithValue("$rating", (object?)item.Rating ?? DBNull.Value);
             await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
 
-            if (item.SidecarRel is not null)
+            try
             {
-                try
-                {
-                    await ImportSidecarAsync(item, (SqliteTransaction)tx, cancellationToken).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    AppLog.Error($"import sidecar {item.RelPath}", ex);
-                }
+                tagsChanged |= await ImportSidecarAsync(item, (SqliteTransaction)tx, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Error($"import sidecar {item.RelPath}", ex);
             }
         }
 
         await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
         await SetMetaAsync("last_scan_at", DateTimeOffset.UtcNow.ToString("O"), cancellationToken).ConfigureAwait(false);
-        await RecalcUseCountsAsync(cancellationToken).ConfigureAwait(false);
+        return tagsChanged;
         }
         finally
         {
@@ -378,18 +386,19 @@ public sealed class SqliteLibraryIndex : ILibraryIndex
             ? string.Empty
             : " OR t.name IN (" + string.Join(',', extra.Select(a => "'" + a + "'")) + ")";
 
+        var nameMatch = $"(t.name = '{name}'{aliasSql})";
         string match;
         if (category == "rating")
         {
-            match = $"(LOWER(IFNULL(rating, '')) = '{name}' OR id IN (SELECT media_id FROM media_tags mt JOIN tags t ON t.id = mt.tag_id WHERE (t.name = '{name}'{aliasSql}) AND t.category = 'rating'))";
+            match = $"(LOWER(IFNULL(rating, '')) = '{name}' OR id IN (SELECT DISTINCT media_id FROM media_tags mt JOIN tags t ON t.id = mt.tag_id WHERE {nameMatch} AND t.category = 'rating'))";
         }
         else if (category is not null)
         {
-            match = $"id IN (SELECT media_id FROM media_tags mt JOIN tags t ON t.id = mt.tag_id WHERE (instr(t.name, '{name}') > 0{aliasSql}) AND t.category = '{category}')";
+            match = $"id IN (SELECT DISTINCT media_id FROM media_tags mt JOIN tags t ON t.id = mt.tag_id WHERE {nameMatch} AND t.category = '{category}')";
         }
         else
         {
-            match = $"id IN (SELECT media_id FROM media_tags mt JOIN tags t ON t.id = mt.tag_id WHERE instr(t.name, '{name}') > 0{aliasSql})";
+            match = $"id IN (SELECT DISTINCT media_id FROM media_tags mt JOIN tags t ON t.id = mt.tag_id WHERE {nameMatch})";
         }
 
         return clause.Exclude ? $"NOT ({match})" : match;
@@ -399,8 +408,25 @@ public sealed class SqliteLibraryIndex : ILibraryIndex
         WithLockAsync(async () =>
         {
             await using var cmd = _connection.CreateCommand();
-            cmd.CommandText = "SELECT COUNT(*) FROM media WHERE is_missing = 0";
-            var count = Convert.ToInt32(await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false));
+            cmd.CommandText = """
+                SELECT
+                  COUNT(*) AS total,
+                  SUM(CASE WHEN kind = 'image' THEN 1 ELSE 0 END) AS images,
+                  SUM(CASE WHEN kind = 'video' THEN 1 ELSE 0 END) AS videos
+                FROM media
+                WHERE is_missing = 0
+                """;
+            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            var total = 0;
+            var images = 0;
+            var videos = 0;
+            if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                total = reader.IsDBNull(0) ? 0 : Convert.ToInt32(reader.GetInt64(0));
+                images = reader.IsDBNull(1) ? 0 : Convert.ToInt32(reader.GetInt64(1));
+                videos = reader.IsDBNull(2) ? 0 : Convert.ToInt32(reader.GetInt64(2));
+            }
+
             var last = await GetMetaAsync("last_scan_at", cancellationToken).ConfigureAwait(false);
             DateTimeOffset? scanned = null;
             if (last is not null && DateTimeOffset.TryParse(last, out var parsed))
@@ -413,7 +439,9 @@ public sealed class SqliteLibraryIndex : ILibraryIndex
                 RootPath = RootPath,
                 GeneratedFolderName = _generatedFolderName,
                 LastScanAt = scanned,
-                FileCount = count,
+                FileCount = total,
+                ImageCount = images,
+                VideoCount = videos,
                 IsOffline = !Directory.Exists(RootPath)
             };
         }, cancellationToken);
@@ -678,6 +706,19 @@ public sealed class SqliteLibraryIndex : ILibraryIndex
                 });
             }
 
+            var rating = await ReadMediaRatingAsync(mediaId, cancellationToken).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(rating)
+                && !tags.Any(t => IsRatingCategory(t.Category)
+                    && t.Name.Equals(rating, StringComparison.OrdinalIgnoreCase)))
+            {
+                tags.Insert(0, new TagRecord
+                {
+                    Name = rating,
+                    Category = "rating",
+                    UseCount = await CountRatingAsync(rating, cancellationToken).ConfigureAwait(false)
+                });
+            }
+
             return tags;
         }
         finally
@@ -700,6 +741,7 @@ public sealed class SqliteLibraryIndex : ILibraryIndex
         try
         {
         await using var tx = await _connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        var oldIds = await LoadTagIdsAsync(mediaId, (SqliteTransaction)tx, cancellationToken).ConfigureAwait(false);
         await using (var del = _connection.CreateCommand())
         {
             del.Transaction = (SqliteTransaction)tx;
@@ -708,10 +750,17 @@ public sealed class SqliteLibraryIndex : ILibraryIndex
             await del.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
 
+        var newIds = new HashSet<long>();
         foreach (var tag in tags)
         {
+            if (IsRatingCategory(tag.Category))
+            {
+                continue;
+            }
+
             var tagId = await EnsureTagAsync(tag.Name, (SqliteTransaction)tx, cancellationToken, tag.Category)
                 .ConfigureAwait(false);
+            newIds.Add(tagId);
             await using var ins = _connection.CreateCommand();
             ins.Transaction = (SqliteTransaction)tx;
             ins.CommandText = "INSERT OR IGNORE INTO media_tags (media_id, tag_id, source) VALUES ($m, $t, 'sidecar')";
@@ -720,7 +769,9 @@ public sealed class SqliteLibraryIndex : ILibraryIndex
             await ins.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        var rating = tags.FirstOrDefault(t => t.Category == "rating")?.Name;
+        await AdjustUseCountsAsync(oldIds, newIds, (SqliteTransaction)tx, cancellationToken).ConfigureAwait(false);
+
+        var rating = tags.FirstOrDefault(t => IsRatingCategory(t.Category))?.Name;
 
         string? relPath;
         await using (var relCmd = _connection.CreateCommand())
@@ -750,7 +801,6 @@ public sealed class SqliteLibraryIndex : ILibraryIndex
         }
 
         await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
-        await RecalcUseCountsAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -764,6 +814,7 @@ public sealed class SqliteLibraryIndex : ILibraryIndex
         try
         {
         await using var tx = await _connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        var oldIds = await LoadTagIdsAsync(mediaId, (SqliteTransaction)tx, cancellationToken).ConfigureAwait(false);
         await using (var del = _connection.CreateCommand())
         {
             del.Transaction = (SqliteTransaction)tx;
@@ -772,10 +823,17 @@ public sealed class SqliteLibraryIndex : ILibraryIndex
             await del.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
 
+        var newIds = new HashSet<long>();
         foreach (var tag in tags)
         {
+            if (IsRatingCategory(tag.Category))
+            {
+                continue;
+            }
+
             var tagId = await EnsureTagAsync(tag.Name, (SqliteTransaction)tx, cancellationToken, tag.Category)
                 .ConfigureAwait(false);
+            newIds.Add(tagId);
             await using var ins = _connection.CreateCommand();
             ins.Transaction = (SqliteTransaction)tx;
             ins.CommandText = """
@@ -788,6 +846,8 @@ public sealed class SqliteLibraryIndex : ILibraryIndex
             ins.Parameters.AddWithValue("$conf", tag.Score);
             await ins.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
+
+        await AdjustUseCountsAsync(oldIds, newIds, (SqliteTransaction)tx, cancellationToken).ConfigureAwait(false);
 
         string? relPath;
         await using (var relCmd = _connection.CreateCommand())
@@ -818,7 +878,6 @@ public sealed class SqliteLibraryIndex : ILibraryIndex
         }
 
         await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
-        await RecalcUseCountsAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -835,7 +894,7 @@ public sealed class SqliteLibraryIndex : ILibraryIndex
             cmd.CommandText = "DELETE FROM media WHERE id = $id";
             cmd.Parameters.AddWithValue("$id", id);
             await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            await RecalcUseCountsAsync(cancellationToken).ConfigureAwait(false);
+            await RecalcUseCountsCoreAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -917,7 +976,20 @@ public sealed class SqliteLibraryIndex : ILibraryIndex
                 });
             }
 
-            return (IReadOnlyList<TagRecord>)list;
+            foreach (var rating in await ListRatingRecordsAsync(prefix, cancellationToken).ConfigureAwait(false))
+            {
+                if (list.All(t => !IsRatingCategory(t.Category)
+                    || !t.Name.Equals(rating.Name, StringComparison.OrdinalIgnoreCase)))
+                {
+                    list.Add(rating);
+                }
+            }
+
+            return (IReadOnlyList<TagRecord>)list
+                .OrderByDescending(t => t.UseCount)
+                .ThenBy(t => t.Name, StringComparer.OrdinalIgnoreCase)
+                .Take(Math.Max(1, limit))
+                .ToList();
         }, cancellationToken);
 
     public Task<IReadOnlyList<TagRecord>> ListTagsAsync(int limit = 5000, CancellationToken cancellationToken = default) =>
@@ -930,7 +1002,7 @@ public sealed class SqliteLibraryIndex : ILibraryIndex
                 ORDER BY use_count DESC, name
                 LIMIT $n;
                 """;
-            cmd.Parameters.AddWithValue("$n", Math.Clamp(limit, 1, 20_000));
+            cmd.Parameters.AddWithValue("$n", Math.Clamp(limit, 1, 1_000_000));
             var list = new List<TagRecord>();
             await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -943,7 +1015,16 @@ public sealed class SqliteLibraryIndex : ILibraryIndex
                 });
             }
 
-            return (IReadOnlyList<TagRecord>)list;
+            foreach (var rating in await ListRatingRecordsAsync(null, cancellationToken).ConfigureAwait(false))
+            {
+                list.Add(rating);
+            }
+
+            return (IReadOnlyList<TagRecord>)list
+                .OrderByDescending(t => t.UseCount)
+                .ThenBy(t => t.Name, StringComparer.OrdinalIgnoreCase)
+                .Take(Math.Clamp(limit, 1, 1_000_000))
+                .ToList();
         }, cancellationToken);
 
     public Task<IReadOnlyList<string>> ListExtensionsAsync(CancellationToken cancellationToken = default) =>
@@ -1129,12 +1210,46 @@ public sealed class SqliteLibraryIndex : ILibraryIndex
         return DateTimeOffset.TryParse(reader.GetString(ord), out var value) ? value : null;
     }
 
-    private async Task ImportSidecarAsync(MediaItem item, SqliteTransaction tx, CancellationToken cancellationToken)
+    private async Task<bool> ImportSidecarAsync(MediaItem item, SqliteTransaction tx, CancellationToken cancellationToken)
     {
-        var full = GeneratedLayout.ToFullPath(RootPath, item.SidecarRel!);
+        await using var idCmd = _connection.CreateCommand();
+        idCmd.Transaction = tx;
+        idCmd.CommandText = "SELECT id, tag_count, tagged_at FROM media WHERE rel_path = $rel";
+        idCmd.Parameters.AddWithValue("$rel", item.RelPath);
+        long mediaId;
+        var tagCount = 0;
+        DateTimeOffset? taggedAt = null;
+        await using (var idReader = await idCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
+        {
+            if (!await idReader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                return false;
+            }
+
+            mediaId = idReader.GetInt64(0);
+            tagCount = idReader.IsDBNull(1) ? 0 : idReader.GetInt32(1);
+            taggedAt = idReader.IsDBNull(2)
+                ? null
+                : DateTimeOffset.TryParse(idReader.GetString(2), out var parsed) ? parsed : null;
+        }
+
+        var sidecarRel = item.SidecarRel ?? SidecarFormat.SidecarRelative(item.RelPath);
+        var full = GeneratedLayout.ToFullPath(RootPath, sidecarRel);
         if (!File.Exists(full))
         {
-            return;
+            if (tagCount == 0)
+            {
+                return false;
+            }
+
+            await ClearMediaTagsAsync(mediaId, tx, cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+
+        if (tagCount > 0 && taggedAt is { } tagged
+            && File.GetLastWriteTimeUtc(full) <= tagged.UtcDateTime)
+        {
+            return false;
         }
 
         string text;
@@ -1145,33 +1260,23 @@ public sealed class SqliteLibraryIndex : ILibraryIndex
         catch (Exception ex)
         {
             AppLog.Error($"sidecar {full}", ex);
-            return;
+            return false;
         }
+
         var tags = SidecarFormat.ParseRecords(text);
-        if (tags.Count == 0)
-        {
-            return;
-        }
-
-        await using var idCmd = _connection.CreateCommand();
-        idCmd.Transaction = tx;
-        idCmd.CommandText = "SELECT id FROM media WHERE rel_path = $rel";
-        idCmd.Parameters.AddWithValue("$rel", item.RelPath);
-        var mediaIdObj = await idCmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        if (mediaIdObj is null or DBNull)
-        {
-            return;
-        }
-
-        var mediaId = Convert.ToInt64(mediaIdObj);
         await using var del = _connection.CreateCommand();
         del.Transaction = tx;
-        del.CommandText = "DELETE FROM media_tags WHERE media_id = $id AND source = 'sidecar'";
+        del.CommandText = "DELETE FROM media_tags WHERE media_id = $id";
         del.Parameters.AddWithValue("$id", mediaId);
         await del.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
 
         foreach (var tag in tags)
         {
+            if (IsRatingCategory(tag.Category))
+            {
+                continue;
+            }
+
             var tagId = await EnsureTagAsync(tag.Name, tx, cancellationToken, tag.Category).ConfigureAwait(false);
             await using var ins = _connection.CreateCommand();
             ins.Transaction = tx;
@@ -1184,20 +1289,45 @@ public sealed class SqliteLibraryIndex : ILibraryIndex
             await ins.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        var rating = tags.FirstOrDefault(t => t.Category == "rating")?.Name;
+        var rating = tags.FirstOrDefault(t => IsRatingCategory(t.Category))?.Name;
         await using var count = _connection.CreateCommand();
         count.Transaction = tx;
         count.CommandText = """
             UPDATE media SET
               tag_count = (SELECT COUNT(DISTINCT tag_id) FROM media_tags WHERE media_id = $id),
-              tagged_at = $now,
-              rating = COALESCE($rating, rating)
+              tagged_at = CASE WHEN (SELECT COUNT(DISTINCT tag_id) FROM media_tags WHERE media_id = $id) > 0 THEN $now ELSE NULL END,
+              rating = $rating,
+              sidecar_rel = $sidecar
             WHERE id = $id;
             """;
         count.Parameters.AddWithValue("$id", mediaId);
         count.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O"));
         count.Parameters.AddWithValue("$rating", (object?)rating ?? DBNull.Value);
+        count.Parameters.AddWithValue("$sidecar", sidecarRel);
         await count.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    private async Task ClearMediaTagsAsync(long mediaId, SqliteTransaction tx, CancellationToken cancellationToken)
+    {
+        await using var del = _connection.CreateCommand();
+        del.Transaction = tx;
+        del.CommandText = "DELETE FROM media_tags WHERE media_id = $id";
+        del.Parameters.AddWithValue("$id", mediaId);
+        await del.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+
+        await using var upd = _connection.CreateCommand();
+        upd.Transaction = tx;
+        upd.CommandText = """
+            UPDATE media SET
+              tag_count = 0,
+              tagged_at = NULL,
+              rating = NULL,
+              sidecar_rel = NULL
+            WHERE id = $id;
+            """;
+        upd.Parameters.AddWithValue("$id", mediaId);
+        await upd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<long> EnsureTagAsync(string name, SqliteTransaction? tx, CancellationToken cancellationToken, string category = "general")
@@ -1245,11 +1375,205 @@ public sealed class SqliteLibraryIndex : ILibraryIndex
         return Convert.ToInt64(id);
     }
 
-    private async Task RecalcUseCountsAsync(CancellationToken cancellationToken)
+    public async Task RecalcUseCountsAsync(CancellationToken cancellationToken = default)
+    {
+        await _mutex.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await RecalcUseCountsCoreAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _mutex.Release();
+        }
+    }
+
+    private async Task RecalcUseCountsCoreAsync(CancellationToken cancellationToken)
     {
         await using var cmd = _connection.CreateCommand();
-        cmd.CommandText = "UPDATE tags SET use_count = (SELECT COUNT(*) FROM media_tags WHERE tag_id = tags.id)";
+        cmd.CommandText = """
+            UPDATE tags SET use_count = (
+              SELECT COUNT(DISTINCT mt.media_id)
+              FROM media_tags mt
+              INNER JOIN media m ON m.id = mt.media_id
+              WHERE mt.tag_id = tags.id AND m.is_missing = 0
+            )
+            """;
         await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        await PruneUnusedTagsCoreAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task PruneUnusedTagsCoreAsync(CancellationToken cancellationToken)
+    {
+        await using var cmd = _connection.CreateCommand();
+        cmd.CommandText = "DELETE FROM tags WHERE id NOT IN (SELECT DISTINCT tag_id FROM media_tags)";
+        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task StripRatingTagLinksAsync(CancellationToken cancellationToken)
+    {
+        await using var delLinks = _connection.CreateCommand();
+        delLinks.CommandText = """
+            DELETE FROM media_tags
+            WHERE tag_id IN (SELECT id FROM tags WHERE category = 'rating')
+            """;
+        await delLinks.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+
+        await using var delTags = _connection.CreateCommand();
+        delTags.CommandText = "DELETE FROM tags WHERE category = 'rating'";
+        await delTags.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task MigrateMediaTagsPrimaryKeyIfNeededAsync(CancellationToken cancellationToken)
+    {
+        await using var schema = _connection.CreateCommand();
+        schema.CommandText = "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'media_tags'";
+        var sql = await schema.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as string;
+        if (string.IsNullOrEmpty(sql)
+            || (!sql.Contains("tag_id, source", StringComparison.OrdinalIgnoreCase)
+                && !sql.Contains("tag_id,source", StringComparison.OrdinalIgnoreCase)))
+        {
+            return;
+        }
+
+        await using var rebuild = _connection.CreateCommand();
+        rebuild.CommandText = """
+            DROP TABLE IF EXISTS media_tags_new;
+            CREATE TABLE media_tags_new (
+              media_id     INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+              tag_id       INTEGER NOT NULL REFERENCES tags(id),
+              source       TEXT NOT NULL,
+              model_id     TEXT,
+              confidence   REAL,
+              PRIMARY KEY (media_id, tag_id)
+            );
+            INSERT INTO media_tags_new (media_id, tag_id, source, model_id, confidence)
+            SELECT
+              media_id,
+              tag_id,
+              CASE WHEN MAX(CASE WHEN source = 'sidecar' THEN 1 ELSE 0 END) = 1 THEN 'sidecar' ELSE MAX(source) END,
+              MAX(model_id),
+              MAX(confidence)
+            FROM media_tags
+            GROUP BY media_id, tag_id;
+            DROP TABLE media_tags;
+            ALTER TABLE media_tags_new RENAME TO media_tags;
+            CREATE INDEX IF NOT EXISTS ix_mt_tag ON media_tags(tag_id);
+            """;
+        await rebuild.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<string?> ReadMediaRatingAsync(long mediaId, CancellationToken cancellationToken)
+    {
+        await using var cmd = _connection.CreateCommand();
+        cmd.CommandText = "SELECT rating FROM media WHERE id = $id";
+        cmd.Parameters.AddWithValue("$id", mediaId);
+        var value = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        var rating = value as string;
+        return string.IsNullOrWhiteSpace(rating) ? null : rating.Trim();
+    }
+
+    private async Task<int> CountRatingAsync(string rating, CancellationToken cancellationToken)
+    {
+        await using var cmd = _connection.CreateCommand();
+        cmd.CommandText = """
+            SELECT COUNT(*) FROM media
+            WHERE is_missing = 0 AND LOWER(IFNULL(rating, '')) = $r
+            """;
+        cmd.Parameters.AddWithValue("$r", rating.ToLowerInvariant());
+        var value = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        return Convert.ToInt32(value);
+    }
+
+    private async Task<List<TagRecord>> ListRatingRecordsAsync(string? prefix, CancellationToken cancellationToken)
+    {
+        await using var cmd = _connection.CreateCommand();
+        if (string.IsNullOrWhiteSpace(prefix))
+        {
+            cmd.CommandText = """
+                SELECT rating, COUNT(*) FROM media
+                WHERE is_missing = 0 AND rating IS NOT NULL AND TRIM(rating) != ''
+                GROUP BY rating
+                """;
+        }
+        else
+        {
+            cmd.CommandText = """
+                SELECT rating, COUNT(*) FROM media
+                WHERE is_missing = 0 AND rating IS NOT NULL AND TRIM(rating) != ''
+                  AND instr(LOWER(rating), $p) > 0
+                GROUP BY rating
+                """;
+            cmd.Parameters.AddWithValue("$p", prefix.Replace('_', ' ').ToLowerInvariant());
+        }
+
+        var list = new List<TagRecord>();
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            list.Add(new TagRecord
+            {
+                Name = reader.GetString(0),
+                Category = "rating",
+                UseCount = Convert.ToInt32(reader.GetInt64(1))
+            });
+        }
+
+        return list;
+    }
+
+    private static bool IsRatingCategory(string? category) =>
+        string.Equals(category, "rating", StringComparison.OrdinalIgnoreCase);
+
+    private async Task<HashSet<long>> LoadTagIdsAsync(long mediaId, SqliteTransaction tx, CancellationToken cancellationToken)
+    {
+        var ids = new HashSet<long>();
+        await using var cmd = _connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT DISTINCT tag_id FROM media_tags WHERE media_id = $id";
+        cmd.Parameters.AddWithValue("$id", mediaId);
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            ids.Add(reader.GetInt64(0));
+        }
+
+        return ids;
+    }
+
+    private async Task AdjustUseCountsAsync(
+        HashSet<long> oldIds,
+        HashSet<long> newIds,
+        SqliteTransaction tx,
+        CancellationToken cancellationToken)
+    {
+        foreach (var id in oldIds)
+        {
+            if (newIds.Contains(id))
+            {
+                continue;
+            }
+
+            await using var dec = _connection.CreateCommand();
+            dec.Transaction = tx;
+            dec.CommandText = "UPDATE tags SET use_count = MAX(0, use_count - 1) WHERE id = $id";
+            dec.Parameters.AddWithValue("$id", id);
+            await dec.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        foreach (var id in newIds)
+        {
+            if (oldIds.Contains(id))
+            {
+                continue;
+            }
+
+            await using var inc = _connection.CreateCommand();
+            inc.Transaction = tx;
+            inc.CommandText = "UPDATE tags SET use_count = use_count + 1 WHERE id = $id";
+            inc.Parameters.AddWithValue("$id", id);
+            await inc.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
     }
 
     private async Task SetMetaAsync(string key, string value, CancellationToken cancellationToken)

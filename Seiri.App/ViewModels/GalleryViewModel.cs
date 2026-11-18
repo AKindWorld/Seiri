@@ -116,6 +116,13 @@ public partial class GalleryViewModel : ObservableObject
     public string HeaderTitle { get; private set; } = "Gallery";
     public string HeaderDetail { get; private set; } = string.Empty;
     public bool HasHeaderDetail => !string.IsNullOrEmpty(HeaderDetail);
+    public string EmptyGlyph { get; private set; } = "\uE8B7";
+    public string EmptyTitle { get; private set; } = "Add a folder to start";
+    public string EmptyBody { get; private set; } = string.Empty;
+    public bool HasEmptyBody => !string.IsNullOrEmpty(EmptyBody);
+    public bool ShowEmptyAddFolder { get; private set; } = true;
+    public bool ShowEmptyDemo { get; private set; } = true;
+    public bool ShowEmptyClearSearch { get; private set; }
 
     [ObservableProperty]
     public partial string CurrentGroupLabel { get; set; } = string.Empty;
@@ -168,9 +175,13 @@ public partial class GalleryViewModel : ObservableObject
     public string FilterIncludeNeedle { get => field; set { field = value; ApplyFilterNeedles(); } } = string.Empty;
     public string FilterExcludeNeedle { get => field; set { field = value; ApplyFilterNeedles(); } } = string.Empty;
     public string FilterCharacterNeedle { get => field; set { field = value; ApplyFilterNeedles(); } } = string.Empty;
+    public string FilterExtensionNeedle { get => field; set { field = value; ApplyFilterNeedles(); } } = string.Empty;
+    public string FilterFolderNeedle { get => field; set { field = value; ApplyFilterNeedles(); } } = string.Empty;
     public string FilterIncludeHeader { get; private set; } = "Include tags";
     public string FilterExcludeHeader { get; private set; } = "Exclude tags";
     public string FilterCharacterHeader { get; private set; } = "Characters";
+    public string FilterExtensionsHeader { get; private set; } = "Extensions";
+    public string FilterFoldersHeader { get; private set; } = "Folders";
     public int FilterDateMode { get; set; }
     public int FilterDateField { get; set; }
     public DateTimeOffset? FilterDate { get; set; } = DateTimeOffset.Now;
@@ -184,9 +195,46 @@ public partial class GalleryViewModel : ObservableObject
     private List<FilterTagRow> _includeAll = [];
     private List<FilterTagRow> _excludeAll = [];
     private List<FilterTagRow> _characterAll = [];
+    private List<FilterChoice> _extensionAll = [];
+    private List<FilterChoice> _folderAll = [];
     private List<TagRecord> _tagAll = [];
 
+    private int _refreshRunning;
+    private int _refreshPending;
+
     public async Task RefreshAsync(bool force = false)
+    {
+        if (!UiThread.HasAccess)
+        {
+            await UiThread.RunAsync(() => RefreshAsync(force)).ConfigureAwait(true);
+            return;
+        }
+
+        if (Interlocked.Exchange(ref _refreshRunning, 1) == 1)
+        {
+            Interlocked.Exchange(ref _refreshPending, 1);
+            return;
+        }
+
+        try
+        {
+            await RefreshCoreAsync(force).ConfigureAwait(true);
+            while (Interlocked.Exchange(ref _refreshPending, 0) == 1)
+            {
+                await RefreshCoreAsync(force: true).ConfigureAwait(true);
+            }
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _refreshRunning, 0);
+            if (Interlocked.Exchange(ref _refreshPending, 0) == 1)
+            {
+                _ = RefreshAsync(true);
+            }
+        }
+    }
+
+    private async Task RefreshCoreAsync(bool force)
     {
         if (!force && _shell.IsTagging && Items.Count > 0)
         {
@@ -208,7 +256,7 @@ public partial class GalleryViewModel : ObservableObject
         IReadOnlyList<MediaItem> items;
         try
         {
-            items = await Task.Run(() => _shell.QueryAsync(query));
+            items = await Task.Run(() => _shell.QueryAsync(query)).ConfigureAwait(true);
         }
         catch (Exception ex)
         {
@@ -253,10 +301,10 @@ public partial class GalleryViewModel : ObservableObject
             var untaggedQuery = query.Clone();
             untaggedQuery.Tagged = TaggedFilter.Untagged;
             untaggedQuery.Kind = MediaKindFilter.Images;
-            var untaggedCount = await Task.Run(() => _shell.CountAsync(untaggedQuery));
+            var untaggedCount = await Task.Run(() => _shell.CountAsync(untaggedQuery)).ConfigureAwait(true);
             var allQuery = query.Clone();
             allQuery.Tagged = TaggedFilter.All;
-            var allCount = await Task.Run(() => _shell.CountAsync(allQuery));
+            var allCount = await Task.Run(() => _shell.CountAsync(allQuery)).ConfigureAwait(true);
             Subtitle = $"{untaggedCount} untagged of {allCount}";
         }
 
@@ -730,14 +778,17 @@ public partial class GalleryViewModel : ObservableObject
     {
         try
         {
-            var tags = await _shell.GetTagRecordsAsync(item);
-            SelectedTags.Clear();
-            foreach (var tag in tags)
+            var tags = await _shell.GetTagRecordsAsync(item).ConfigureAwait(true);
+            await UiThread.RunAsync(() =>
             {
-                SelectedTags.Add(tag);
-            }
+                SelectedTags.Clear();
+                foreach (var tag in tags)
+                {
+                    SelectedTags.Add(tag);
+                }
 
-            NotifyTagGroups();
+                NotifyTagGroups();
+            }).ConfigureAwait(true);
         }
         catch (Exception ex)
         {
@@ -762,6 +813,28 @@ public partial class GalleryViewModel : ObservableObject
         ImageEpoch++;
     }
 
+    public void ApplyDimensions(MediaItem item, int width, int height)
+    {
+        if (!UiThread.HasAccess)
+        {
+            _ = UiThread.RunAsync(() => ApplyDimensions(item, width, height));
+            return;
+        }
+
+        item.Width = width;
+        item.Height = height;
+        if (SelectedItem is null
+            || SelectedItem.Id != item.Id
+            || !SelectedItem.LibraryRoot.Equals(item.LibraryRoot, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        SelectedItem.Width = width;
+        SelectedItem.Height = height;
+        OnPropertyChanged(nameof(SelectedItem));
+    }
+
     public async Task OpenFilterAsync()
     {
         IReadOnlyList<TagRecord> tags;
@@ -780,19 +853,13 @@ public partial class GalleryViewModel : ObservableObject
             .Where(t => t.Category == "character")
             .Select(t => new FilterTagRow { Name = t.Name, Category = t.Category, UseCount = t.UseCount })
             .ToList();
+        _extensionAll = (await _shell.ListExtensionsAsync())
+            .Select(ext => new FilterChoice { Label = ext })
+            .ToList();
+        _folderAll = (await _shell.ListFolderNamesAsync())
+            .Select(folder => new FilterChoice { Label = folder })
+            .ToList();
         ApplyFilterNeedles();
-
-        FilterExtensions.Clear();
-        foreach (var ext in await _shell.ListExtensionsAsync())
-        {
-            FilterExtensions.Add(new FilterChoice { Label = ext });
-        }
-
-        FilterFolders.Clear();
-        foreach (var folder in await _shell.ListFolderNamesAsync())
-        {
-            FilterFolders.Add(new FilterChoice { Label = folder });
-        }
 
         HydrateFiltersFromSearch();
         RefreshFilterSummaries();
@@ -821,7 +888,7 @@ public partial class GalleryViewModel : ObservableObject
             query.Tags.Add(new TagClause { Name = row.Name, Category = "character" });
         }
 
-        foreach (var ext in FilterExtensions.Where(e => e.IsSelected))
+        foreach (var ext in _extensionAll.Where(e => e.IsSelected))
         {
             query.Extensions.Add(ext.Label);
         }
@@ -841,7 +908,7 @@ public partial class GalleryViewModel : ObservableObject
             query.Colors.Add(color.Label);
         }
 
-        query.Folders = FilterFolders.Where(f => f.IsSelected).Select(f => f.Label).ToList();
+        query.Folders = _folderAll.Where(f => f.IsSelected).Select(f => f.Label).ToList();
         if (query.Folders.Count == 1)
         {
             query.Folder = query.Folders[0];
@@ -903,12 +970,12 @@ public partial class GalleryViewModel : ObservableObject
                 && t.Category == "character");
         }
 
-        foreach (var ext in FilterExtensions)
+        foreach (var ext in _extensionAll)
         {
             ext.IsSelected = query.Extensions.Contains(ext.Label);
         }
 
-        foreach (var folder in FilterFolders)
+        foreach (var folder in _folderAll)
         {
             folder.IsSelected = query.Folders.Any(f => f.Equals(folder.Label, StringComparison.OrdinalIgnoreCase))
                 || (query.Folder?.Equals(folder.Label, StringComparison.OrdinalIgnoreCase) ?? false);
@@ -1111,6 +1178,8 @@ public partial class GalleryViewModel : ObservableObject
         ReplaceFilterList(FilterIncludeTags, _includeAll, FilterIncludeNeedle);
         ReplaceFilterList(FilterExcludeTags, _excludeAll, FilterExcludeNeedle);
         ReplaceFilterList(FilterCharacterTags, _characterAll, FilterCharacterNeedle);
+        ReplaceFilterChoices(FilterExtensions, _extensionAll, FilterExtensionNeedle);
+        ReplaceFilterChoices(FilterFolders, _folderAll, FilterFolderNeedle);
     }
 
     private static void ReplaceFilterList(ObservableCollection<FilterTagRow> target, List<FilterTagRow> source, string needle)
@@ -1135,9 +1204,13 @@ public partial class GalleryViewModel : ObservableObject
         FilterIncludeHeader = HeaderCount("Include tags", _includeAll);
         FilterExcludeHeader = HeaderCount("Exclude tags", _excludeAll);
         FilterCharacterHeader = HeaderCount("Characters", _characterAll);
+        FilterExtensionsHeader = HeaderCount("Extensions", _extensionAll);
+        FilterFoldersHeader = HeaderCount("Folders", _folderAll);
         OnPropertyChanged(nameof(FilterIncludeHeader));
         OnPropertyChanged(nameof(FilterExcludeHeader));
         OnPropertyChanged(nameof(FilterCharacterHeader));
+        OnPropertyChanged(nameof(FilterExtensionsHeader));
+        OnPropertyChanged(nameof(FilterFoldersHeader));
     }
 
     private static string HeaderCount(string title, List<FilterTagRow> rows)
@@ -1152,6 +1225,37 @@ public partial class GalleryViewModel : ObservableObject
         }
 
         return n > 0 ? $"{title} ({n})" : title;
+    }
+
+    private static string HeaderCount(string title, List<FilterChoice> rows)
+    {
+        var n = 0;
+        for (var i = 0; i < rows.Count; i++)
+        {
+            if (rows[i].IsSelected)
+            {
+                n++;
+            }
+        }
+
+        return n > 0 ? $"{title} ({n})" : title;
+    }
+
+    private static void ReplaceFilterChoices(ObservableCollection<FilterChoice> target, List<FilterChoice> source, string needle)
+    {
+        target.Clear();
+        var n = needle?.Trim() ?? string.Empty;
+        foreach (var row in source)
+        {
+            if (n.Length == 0 || TagMatch.Contains(row.Label, n))
+            {
+                target.Add(row);
+                if (target.Count >= 400)
+                {
+                    break;
+                }
+            }
+        }
     }
 
     public void UpdateCurrentGroup(double offset, IReadOnlyList<LayoutRect> rects)
@@ -1211,7 +1315,96 @@ public partial class GalleryViewModel : ObservableObject
         OnPropertyChanged(nameof(HasHeaderDetail));
         OnPropertyChanged(nameof(HasQuery));
         OnPropertyChanged(nameof(ShowGroupCaption));
+        UpdateEmptyState();
         _shell.NotifyPageTitle();
+    }
+
+    private void UpdateEmptyState()
+    {
+        ShowEmptyAddFolder = false;
+        ShowEmptyDemo = false;
+        ShowEmptyClearSearch = false;
+        EmptyBody = string.Empty;
+
+        if (!HasLibraries)
+        {
+            EmptyGlyph = "\uE8B7";
+            EmptyTitle = "Add a folder to start";
+            EmptyBody = "Seiri will scan images and videos, read sidecar .txt tags, and keep thumbs in a thumbnail folder inside that directory.";
+            ShowEmptyAddFolder = true;
+            ShowEmptyDemo = true;
+        }
+        else if (HasQuery)
+        {
+            EmptyGlyph = "\uE721";
+            EmptyTitle = "No results";
+            EmptyBody = "Nothing matches this search.";
+            ShowEmptyClearSearch = true;
+        }
+        else if (_shell.CurrentSection == RailSection.Favorites)
+        {
+            EmptyGlyph = "\uEB52";
+            EmptyTitle = "No favorites";
+            EmptyBody = "Star photos to see them here.";
+        }
+        else if (_shell.CurrentSection == RailSection.Tagging)
+        {
+            switch (TaggedFilter)
+            {
+                case TaggedFilter.Untagged:
+                    EmptyGlyph = "\uE73E";
+                    EmptyTitle = "Everything is tagged";
+                    EmptyBody = "No untagged images in this library.";
+                    break;
+                case TaggedFilter.Failed:
+                    EmptyGlyph = "\uE783";
+                    EmptyTitle = "No failed images";
+                    EmptyBody = "Nothing left to retry.";
+                    break;
+                case TaggedFilter.Tagged:
+                    EmptyGlyph = "\uE8EC";
+                    EmptyTitle = "No tagged images";
+                    EmptyBody = "Tag untagged images to fill this list.";
+                    break;
+                default:
+                    EmptyGlyph = "\uE8EC";
+                    EmptyTitle = "No images to tag";
+                    EmptyBody = "Add a folder with photos, then tag untagged.";
+                    break;
+            }
+        }
+        else if (_shell.CurrentSection == RailSection.Directory)
+        {
+            EmptyGlyph = "\uE8B7";
+            EmptyTitle = "No photos in this folder";
+            EmptyBody = "This folder has no matching photos or videos.";
+        }
+        else if (KindFilter == MediaKindFilter.Images)
+        {
+            EmptyGlyph = "\uE8B9";
+            EmptyTitle = "No photos";
+            EmptyBody = "Nothing matches the photos filter.";
+        }
+        else if (KindFilter == MediaKindFilter.Videos)
+        {
+            EmptyGlyph = "\uE714";
+            EmptyTitle = "No videos";
+            EmptyBody = "Nothing matches the videos filter.";
+        }
+        else
+        {
+            EmptyGlyph = "\uE91B";
+            EmptyTitle = "No photos";
+            EmptyBody = "This library has no photos or videos yet.";
+        }
+
+        OnPropertyChanged(nameof(EmptyGlyph));
+        OnPropertyChanged(nameof(EmptyTitle));
+        OnPropertyChanged(nameof(EmptyBody));
+        OnPropertyChanged(nameof(HasEmptyBody));
+        OnPropertyChanged(nameof(ShowEmptyAddFolder));
+        OnPropertyChanged(nameof(ShowEmptyDemo));
+        OnPropertyChanged(nameof(ShowEmptyClearSearch));
     }
 
     private string FirstGroupLabel()
@@ -1298,8 +1491,11 @@ public partial class GalleryViewModel : ObservableObject
     {
         if (selected.Count <= 1 || selected.Count > 100)
         {
-            CommonTags.ReplaceAll([]);
-            OnPropertyChanged(nameof(HasCommonTags));
+            await UiThread.RunAsync(() =>
+            {
+                CommonTags.ReplaceAll([]);
+                OnPropertyChanged(nameof(HasCommonTags));
+            }).ConfigureAwait(true);
             return;
         }
 
@@ -1327,8 +1523,12 @@ public partial class GalleryViewModel : ObservableObject
             }
         }
 
-        CommonTags.ReplaceAll(intersection?.Values.OrderBy(t => t.Name).ToList() ?? []);
-        OnPropertyChanged(nameof(HasCommonTags));
+        var common = intersection?.Values.OrderBy(t => t.Name).ToList() ?? [];
+        await UiThread.RunAsync(() =>
+        {
+            CommonTags.ReplaceAll(common);
+            OnPropertyChanged(nameof(HasCommonTags));
+        }).ConfigureAwait(true);
         }
         catch (Exception ex)
         {

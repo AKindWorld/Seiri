@@ -15,6 +15,14 @@ public sealed partial class SettingsPage : Page
     public SettingsPage()
     {
         InitializeComponent();
+        NavigationCacheMode = Microsoft.UI.Xaml.Navigation.NavigationCacheMode.Required;
+        Loaded += (_, _) =>
+        {
+            var hex = NormalizeHex(ViewModel.Settings.CanvasBackground);
+            _canvasCustom = hex is not "" and not "#272727" and not "#191919" and not "#1C1C1C";
+            SyncCanvasPicker();
+            Bindings.Update();
+        };
     }
 
     public string Theme
@@ -41,6 +49,132 @@ public sealed partial class SettingsPage : Page
             2 => "Dark",
             _ => "System"
         };
+    }
+
+    private bool _canvasCustom;
+    private bool _canvasPickerSync;
+
+    public bool ShowCustomCanvasPicker => CanvasPresetIndex == 4;
+
+    public int CanvasPresetIndex
+    {
+        get
+        {
+            if (_canvasCustom)
+            {
+                return 4;
+            }
+
+            var hex = NormalizeHex(ViewModel.Settings.CanvasBackground);
+            return hex switch
+            {
+                "" => 0,
+                "#272727" => 1,
+                "#191919" => 2,
+                "#1C1C1C" => 3,
+                _ => hex.Length == 0 ? 0 : 4
+            };
+        }
+        set
+        {
+            _canvasCustom = value == 4;
+            ViewModel.Settings.CanvasBackground = value switch
+            {
+                1 => "#272727",
+                2 => "#191919",
+                3 => "#1C1C1C",
+                4 => CustomCanvasHex(),
+                _ => ""
+            };
+            ViewModel.PersistSettings();
+            Bindings.Update();
+            SyncCanvasPicker();
+        }
+    }
+
+    private string CustomCanvasHex()
+    {
+        var current = NormalizeHex(ViewModel.Settings.CanvasBackground);
+        if (current is "" or "#272727" or "#191919" or "#1C1C1C")
+        {
+            return "#2A2A2A";
+        }
+
+        return current;
+    }
+
+    private void OnCanvasColorChanged(ColorPicker sender, ColorChangedEventArgs args)
+    {
+        if (_canvasPickerSync)
+        {
+            return;
+        }
+
+        var c = args.NewColor;
+        _canvasCustom = true;
+        ViewModel.Settings.CanvasBackground = $"#{c.R:X2}{c.G:X2}{c.B:X2}";
+        ViewModel.PersistSettings();
+        Bindings.Update();
+    }
+
+    private void SyncCanvasPicker()
+    {
+        if (CanvasColorPicker is null)
+        {
+            return;
+        }
+
+        _canvasPickerSync = true;
+        try
+        {
+            if (TryParseHex(ViewModel.Settings.CanvasBackground, out var color))
+            {
+                CanvasColorPicker.Color = color;
+            }
+        }
+        finally
+        {
+            _canvasPickerSync = false;
+        }
+    }
+
+    private static string NormalizeHex(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return "";
+        }
+
+        var hex = value.Trim();
+        if (!hex.StartsWith('#'))
+        {
+            hex = "#" + hex;
+        }
+
+        return hex.ToUpperInvariant();
+    }
+
+    private static bool TryParseHex(string? value, out Windows.UI.Color color)
+    {
+        color = Windows.UI.Color.FromArgb(255, 39, 39, 39);
+        var hex = NormalizeHex(value).TrimStart('#');
+        if (hex.Length != 6)
+        {
+            return false;
+        }
+
+        try
+        {
+            var r = Convert.ToByte(hex[..2], 16);
+            var g = Convert.ToByte(hex[2..4], 16);
+            var b = Convert.ToByte(hex[4..6], 16);
+            color = Windows.UI.Color.FromArgb(255, r, g, b);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     public int DensityIndex

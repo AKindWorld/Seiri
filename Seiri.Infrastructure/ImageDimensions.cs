@@ -52,6 +52,7 @@ public static class ImageDimensions
     private static (int, int)? ReadJpeg(FileStream stream)
     {
         stream.Position = 2;
+        var orientation = 1;
         while (stream.Position < stream.Length)
         {
             var b = stream.ReadByte();
@@ -88,23 +89,93 @@ public static class ImageDimensions
                 return null;
             }
 
+            if (marker == 0xE1)
+            {
+                orientation = ReadExifOrientation(stream, len - 2);
+                continue;
+            }
+
             if (marker is 0xC0 or 0xC1 or 0xC2 or 0xC3 or 0xC9 or 0xCA or 0xCB)
             {
                 stream.ReadByte();
                 var h = (stream.ReadByte() << 8) | stream.ReadByte();
                 var w = (stream.ReadByte() << 8) | stream.ReadByte();
-                if (w > 0 && h > 0)
+                if (w <= 0 || h <= 0)
                 {
-                    return (w, h);
+                    return null;
                 }
 
-                return null;
+                if (orientation is 5 or 6 or 7 or 8)
+                {
+                    return (h, w);
+                }
+
+                return (w, h);
             }
 
             stream.Position += len - 2;
         }
 
         return null;
+    }
+
+    private static int ReadExifOrientation(FileStream stream, int payloadLength)
+    {
+        if (payloadLength <= 0)
+        {
+            return 1;
+        }
+
+        var payload = new byte[payloadLength];
+        var read = stream.Read(payload);
+        if (read < 14
+            || payload[0] != (byte)'E' || payload[1] != (byte)'x' || payload[2] != (byte)'i' || payload[3] != (byte)'f')
+        {
+            return 1;
+        }
+
+        const int tiff = 6;
+        var little = payload[tiff] == (byte)'I' && payload[tiff + 1] == (byte)'I';
+        var big = payload[tiff] == (byte)'M' && payload[tiff + 1] == (byte)'M';
+        if (!little && !big)
+        {
+            return 1;
+        }
+
+        int Read16(int offset) =>
+            little ? payload[offset] | (payload[offset + 1] << 8) : (payload[offset] << 8) | payload[offset + 1];
+
+        int Read32(int offset) =>
+            little
+                ? payload[offset] | (payload[offset + 1] << 8) | (payload[offset + 2] << 16) | (payload[offset + 3] << 24)
+                : (payload[offset] << 24) | (payload[offset + 1] << 16) | (payload[offset + 2] << 8) | payload[offset + 3];
+
+        var ifd = tiff + Read32(tiff + 4);
+        if (ifd < tiff || ifd + 2 > payload.Length)
+        {
+            return 1;
+        }
+
+        var count = Read16(ifd);
+        var pos = ifd + 2;
+        for (var i = 0; i < count; i++, pos += 12)
+        {
+            if (pos + 12 > payload.Length)
+            {
+                break;
+            }
+
+            if (Read16(pos) != 0x0112)
+            {
+                continue;
+            }
+
+            var type = Read16(pos + 2);
+            var value = type == 3 ? Read16(pos + 8) : Read32(pos + 8);
+            return value is >= 1 and <= 8 ? value : 1;
+        }
+
+        return 1;
     }
 
     private static (int, int)? ReadWebp(ReadOnlySpan<byte> header, FileStream stream)

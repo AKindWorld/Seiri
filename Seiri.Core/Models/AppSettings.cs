@@ -3,6 +3,10 @@ namespace Seiri.Core.Models;
 public sealed class AppSettings
 {
     public string Theme { get; set; } = "System";
+    /// <summary>
+    /// Gallery/page canvas fill as #RRGGBB. Empty uses the theme default layer brush.
+    /// </summary>
+    public string CanvasBackground { get; set; } = "";
     public GalleryLayoutMode Layout { get; set; } = GalleryLayoutMode.Grid;
     public GroupKey GroupBy { get; set; } = GroupKey.DateTaken;
     public LayoutDensity LayoutDensity { get; set; } = LayoutDensity.Medium;

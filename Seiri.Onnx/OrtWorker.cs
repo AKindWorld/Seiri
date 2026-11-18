@@ -1,12 +1,12 @@
 using System.Collections.Concurrent;
 
-namespace Seiri.Services;
+namespace Seiri.Onnx;
 
 /// <summary>
 /// DirectML / ORT native code is not safe on random thread-pool threads.
 /// Load and Run always happen on this one background thread.
 /// </summary>
-internal static class OrtWorker
+public static class OrtWorker
 {
     private static readonly BlockingCollection<Action> Queue = new();
 

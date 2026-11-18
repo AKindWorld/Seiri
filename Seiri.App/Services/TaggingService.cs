@@ -10,8 +10,8 @@ public sealed class TaggingService : IAsyncDisposable
 {
     private readonly IAppHome _home;
     private readonly LibraryService _libraries;
-    private readonly Dictionary<string, OnnxTagger> _loaded = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private TaggerWorkerClient? _client;
 
     public TaggingService(IAppHome home, LibraryService libraries)
     {
@@ -19,20 +19,11 @@ public sealed class TaggingService : IAsyncDisposable
         _libraries = libraries;
     }
 
-    public async Task UnloadAsync(string id)
+    public Task UnloadAsync(string id)
     {
-        await _gate.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            if (_loaded.Remove(id, out var tagger))
-            {
-                await tagger.DisposeAsync().ConfigureAwait(false);
-            }
-        }
-        finally
-        {
-            _gate.Release();
-        }
+        // Sessions live in the worker for one job; disabling a model is a no-op here.
+        _ = id;
+        return Task.CompletedTask;
     }
 
     public async Task<TaggingRunResult> RunAsync(
@@ -48,156 +39,253 @@ public sealed class TaggingService : IAsyncDisposable
             throw new InvalidOperationException("Enable at least one installed model in Settings → Models.");
         }
 
+        TaggerWorkerClient.ResolveExePath();
         progress?.Report(new TaggingProgress { Total = items.Count, Phase = "loading", CurrentFile = "Loading models…" });
-        var taggers = new List<(ModelCatalogEntry Entry, OnnxTagger Tagger)>();
-        foreach (var model in models)
+
+        var hello = new TaggerHello
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            taggers.Add((model, await GetOrCreateAsync(model, settings.ExecutionProvider, cancellationToken).ConfigureAwait(false)));
+            AppHome = _home.Root,
+            Provider = settings.ExecutionProvider,
+            MaxTags = Math.Clamp(settings.MaxTags, 1, 128),
+            Models = [.. models.Select(entry =>
+            {
+                var preset = settings.ModelPresets.TryGetValue(entry.Id, out var p) ? p : ThresholdPreset.Balanced;
+                var (general, character) = entry.Thresholds(preset);
+                return new TaggerHelloModel
+                {
+                    Id = entry.Id,
+                    Preprocess = entry.Preprocess,
+                    General = general,
+                    Character = character
+                };
+            })]
+        };
+
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        TaggerWorkerClient? client = null;
+        var restarts = 0;
+        try
+        {
+            client = new TaggerWorkerClient();
+            _client = client;
+            await client.StartAsync(hello, cancellationToken).ConfigureAwait(false);
+            LogProvider(settings.ExecutionProvider, client.Models);
+
+            var tagged = 0;
+            var failed = 0;
+            var skipped = 0;
+            var done = 0;
+
+            foreach (var item in items)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                progress?.Report(new TaggingProgress
+                {
+                    Done = done,
+                    Total = items.Count,
+                    CurrentFile = item.FileName,
+                    Tagged = tagged,
+                    Failed = failed,
+                    Skipped = skipped,
+                    Phase = "tagging"
+                });
+
+                if (item.Kind != MediaKind.Image)
+                {
+                    skipped++;
+                    done++;
+                    continue;
+                }
+
+                var sidecarRel = item.SidecarRel ?? SidecarFormat.SidecarRelative(item.RelPath);
+                var sidecarPath = GeneratedLayout.ToFullPath(item.LibraryRoot, sidecarRel);
+                if (!overwrite && item.TagCount == 0 && File.Exists(sidecarPath) && item.TagError is null)
+                {
+                    skipped++;
+                    done++;
+                    continue;
+                }
+
+                var retried = false;
+                while (true)
+                {
+                    var outcome = await TagItemAsync(
+                        client,
+                        item,
+                        settings,
+                        items.Count,
+                        done,
+                        cancellationToken).ConfigureAwait(false);
+                    if (outcome == ItemOutcome.Tagged)
+                    {
+                        tagged++;
+                        break;
+                    }
+
+                    if (outcome == ItemOutcome.Failed)
+                    {
+                        failed++;
+                        break;
+                    }
+
+                    restarts++;
+                    if (restarts > TaggerWorkerClient.MaxRestartsPerJob)
+                    {
+                        throw new InvalidOperationException(
+                            "Tagger worker crashed repeatedly. Tagging stopped.");
+                    }
+
+                    AppLog.Write($"Restarting tagger worker ({restarts}/{TaggerWorkerClient.MaxRestartsPerJob}).");
+                    await client.RestartAsync(cancellationToken).ConfigureAwait(false);
+                    LogProvider(settings.ExecutionProvider, client.Models);
+                    if (retried)
+                    {
+                        failed++;
+                        break;
+                    }
+
+                    retried = true;
+                }
+
+                done++;
+            }
+
+            progress?.Report(new TaggingProgress
+            {
+                Done = done,
+                Total = items.Count,
+                CurrentFile = string.Empty,
+                Tagged = tagged,
+                Failed = failed,
+                Skipped = skipped,
+                Phase = "done"
+            });
+
+            return new TaggingRunResult { Tagged = tagged, Failed = failed, Skipped = skipped, Total = items.Count };
+        }
+        finally
+        {
+            try
+            {
+                await _libraries.RecalcUseCountsAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Error("recalc use counts after tagging", ex);
+            }
+
+            _client = null;
+            if (client is not null)
+            {
+                await client.DisposeAsync().ConfigureAwait(false);
+            }
+
+            _gate.Release();
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        try
+        {
+            await _gate.WaitAsync().ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
         }
 
-        var wantDml = ExecutionProviders.WantsDirectMl(settings.ExecutionProvider);
-        if (wantDml && taggers.Any(t => !t.Tagger.IsDirectMl))
+        try
+        {
+            var client = _client;
+            _client = null;
+            if (client is not null)
+            {
+                await client.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            _gate.Release();
+            _gate.Dispose();
+        }
+    }
+
+    private async Task<ItemOutcome> TagItemAsync(
+        TaggerWorkerClient client,
+        MediaItem item,
+        AppSettings settings,
+        int total,
+        int done,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            AppLog.Heartbeat($"tag {done + 1}/{total} {item.FileName}");
+            var ok = await client.TagAsync(
+                item.FullPath,
+                item.FullPath,
+                decoded => AppLog.Heartbeat($"decoded {item.FileName} {decoded.Width}x{decoded.Height}"),
+                cancellationToken).ConfigureAwait(false);
+
+            await _libraries.ApplyAutoTagsAsync(item, ok.Tags, ok.Rating?.Name, settings, cancellationToken)
+                .ConfigureAwait(false);
+            AppLog.Heartbeat($"tagged {item.FileName}");
+            return ItemOutcome.Tagged;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (TaggerWorkerCrashException ex)
+        {
+            AppLog.Error($"tag worker crash {item.FullPath}", ex);
+            await TryMarkFailedAsync(item, ex.Message, cancellationToken).ConfigureAwait(false);
+            return ItemOutcome.RestartAndRetry;
+        }
+        catch (TaggerFailException ex)
+        {
+            AppLog.Error($"tag {item.FullPath}", ex);
+            await TryMarkFailedAsync(item, ex.Message, cancellationToken).ConfigureAwait(false);
+            return ex.Retryable ? ItemOutcome.RestartAndRetry : ItemOutcome.Failed;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error($"tag {item.FullPath}", ex);
+            await TryMarkFailedAsync(item, ex.Message, cancellationToken).ConfigureAwait(false);
+            return ItemOutcome.Failed;
+        }
+    }
+
+    private async Task TryMarkFailedAsync(MediaItem item, string message, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _libraries.SetTagErrorAsync(item, message, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception markEx)
+        {
+            AppLog.Error($"tag error mark {item.FileName}", markEx);
+        }
+    }
+
+    private static void LogProvider(string requested, IReadOnlyList<TaggerReadyModel> models)
+    {
+        var wantDml = ExecutionProviders.WantsDirectMl(requested);
+        if (wantDml && models.Any(m => !m.Provider.Equals("DirectML", StringComparison.OrdinalIgnoreCase)))
         {
             AppLog.Write("GPU requested but at least one tagger is on CPU (DirectML failed to load).");
         }
         else if (wantDml)
         {
-            AppLog.Write($"Tagging on DirectML with {taggers.Count} model(s).");
+            AppLog.Write($"Tagging on DirectML with {models.Count} model(s).");
         }
-
-        var tagged = 0;
-        var failed = 0;
-        var skipped = 0;
-        var done = 0;
-
-        foreach (var item in items)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            progress?.Report(new TaggingProgress
-            {
-                Done = done,
-                Total = items.Count,
-                CurrentFile = item.FileName,
-                Tagged = tagged,
-                Failed = failed,
-                Skipped = skipped,
-                Phase = "tagging"
-            });
-
-            if (item.Kind != MediaKind.Image)
-            {
-                skipped++;
-                done++;
-                continue;
-            }
-
-            var sidecarRel = item.SidecarRel ?? SidecarFormat.SidecarRelative(item.RelPath);
-            var sidecarPath = GeneratedLayout.ToFullPath(item.LibraryRoot, sidecarRel);
-            if (!overwrite && item.TagCount == 0 && File.Exists(sidecarPath) && item.TagError is null)
-            {
-                skipped++;
-                done++;
-                continue;
-            }
-
-            try
-            {
-                AppLog.Heartbeat($"tag {done + 1}/{items.Count} {item.FileName}");
-                var image = await ImagePixelLoader.LoadScaledAsync(item.FullPath, 448, cancellationToken)
-                    .ConfigureAwait(false);
-                AppLog.Heartbeat($"decoded {item.FileName} {image.Width}x{image.Height}");
-                var results = new List<TagResult>();
-                foreach (var (entry, tagger) in taggers)
-                {
-                    var preset = settings.ModelPresets.TryGetValue(entry.Id, out var p) ? p : ThresholdPreset.Balanced;
-                    var (general, character) = entry.Thresholds(preset);
-                    var options = new TaggerOptions
-                    {
-                        GeneralThreshold = general,
-                        CharacterThreshold = character,
-                        MaxTags = Math.Clamp(settings.MaxTags, 1, 128)
-                    };
-                    results.Add(await tagger.TagAsync(image, options, cancellationToken).ConfigureAwait(false));
-                }
-
-                var merged = TagMerge.UnionMax(results, Math.Clamp(settings.MaxTags, 1, 128));
-                await _libraries.ApplyAutoTagsAsync(item, [.. merged.AllScored()], merged.Rating?.Name, settings, cancellationToken)
-                    .ConfigureAwait(false);
-                tagged++;
-                AppLog.Heartbeat($"tagged {item.FileName}");
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                AppLog.Error($"tag {item.FullPath}", ex);
-                try
-                {
-                    await _libraries.SetTagErrorAsync(item, ex.Message, cancellationToken).ConfigureAwait(false);
-                }
-                catch (Exception markEx)
-                {
-                    AppLog.Error($"tag error mark {item.FileName}", markEx);
-                }
-
-                failed++;
-            }
-
-            done++;
-        }
-
-        progress?.Report(new TaggingProgress
-        {
-            Done = done,
-            Total = items.Count,
-            CurrentFile = string.Empty,
-            Tagged = tagged,
-            Failed = failed,
-            Skipped = skipped,
-            Phase = "done"
-        });
-
-        return new TaggingRunResult { Tagged = tagged, Failed = failed, Skipped = skipped, Total = items.Count };
     }
 
-    public async ValueTask DisposeAsync()
+    private enum ItemOutcome
     {
-        foreach (var tagger in _loaded.Values)
-        {
-            await tagger.DisposeAsync().ConfigureAwait(false);
-        }
-
-        _loaded.Clear();
-        _gate.Dispose();
-    }
-
-    private async Task<OnnxTagger> GetOrCreateAsync(ModelCatalogEntry entry, string provider, CancellationToken cancellationToken)
-    {
-        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            if (_loaded.TryGetValue(entry.Id, out var existing))
-            {
-                if (string.Equals(existing.RequestedProvider, provider, StringComparison.OrdinalIgnoreCase))
-                {
-                    return existing;
-                }
-
-                await existing.DisposeAsync().ConfigureAwait(false);
-                _loaded.Remove(entry.Id);
-            }
-
-            var tagger = new OnnxTagger(entry, _home, provider);
-            await tagger.EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
-            _loaded[entry.Id] = tagger;
-            return tagger;
-        }
-        finally
-        {
-            _gate.Release();
-        }
+        Tagged,
+        Failed,
+        RestartAndRetry
     }
 }

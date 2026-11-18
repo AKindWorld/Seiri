@@ -45,7 +45,10 @@ public sealed class LibraryService : IAsyncDisposable
         return infos;
     }
 
-    public async Task<LibraryInfo> AddAsync(string path, CancellationToken cancellationToken = default)
+    public async Task<LibraryInfo> AddAsync(
+        string path,
+        CancellationToken cancellationToken = default,
+        Action<ScanProgress>? progress = null)
     {
         var root = LibraryNesting.Normalize(path);
         if (!Directory.Exists(root))
@@ -60,7 +63,7 @@ public sealed class LibraryService : IAsyncDisposable
         }
 
         var index = await OpenAsync(root, cancellationToken).ConfigureAwait(false);
-        await ScanAsync(index, cancellationToken).ConfigureAwait(false);
+        await ScanAsync(index, cancellationToken, progress).ConfigureAwait(false);
 
         var roots = existing.ToList();
         if (!roots.Contains(root, StringComparer.OrdinalIgnoreCase))
@@ -93,14 +96,25 @@ public sealed class LibraryService : IAsyncDisposable
         }
     }
 
-    public async Task ScanAsync(ILibraryIndex index, CancellationToken cancellationToken = default)
+    public async Task ScanAsync(
+        ILibraryIndex index,
+        CancellationToken cancellationToken = default,
+        Action<ScanProgress>? progress = null)
     {
+        var folder = new DirectoryInfo(index.RootPath).Name;
+        progress?.Invoke(new ScanProgress(folder, LibraryJobPhase.Counting, 0, null));
+        var total = _scanner.CountMedia(index.RootPath, index.GeneratedFolderName);
+        progress?.Invoke(new ScanProgress(folder, LibraryJobPhase.Counting, total, total));
+        progress?.Invoke(new ScanProgress(folder, LibraryJobPhase.Scanning, 0, total));
+
         var batch = new List<MediaItem>(64);
         var seen = new List<string>();
         await foreach (var item in _scanner.ScanAsync(index.RootPath, index.GeneratedFolderName, cancellationToken).ConfigureAwait(false))
         {
             batch.Add(item);
             seen.Add(item.RelPath);
+            progress?.Invoke(new ScanProgress(folder, LibraryJobPhase.Scanning, seen.Count, total));
+
             if (batch.Count >= 64)
             {
                 await FlushBatchAsync(index, batch, cancellationToken).ConfigureAwait(false);
@@ -112,6 +126,7 @@ public sealed class LibraryService : IAsyncDisposable
             await FlushBatchAsync(index, batch, cancellationToken).ConfigureAwait(false);
         }
 
+        progress?.Invoke(new ScanProgress(folder, LibraryJobPhase.Indexing, 0, 2));
         try
         {
             await index.MarkMissingExceptAsync(seen, cancellationToken).ConfigureAwait(false);
@@ -120,6 +135,18 @@ public sealed class LibraryService : IAsyncDisposable
         {
             AppLog.Error($"mark missing {index.RootPath}", ex);
         }
+
+        progress?.Invoke(new ScanProgress(folder, LibraryJobPhase.Indexing, 1, 2));
+        try
+        {
+            await index.RecalcUseCountsAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error($"recalc use counts {index.RootPath}", ex);
+        }
+
+        progress?.Invoke(new ScanProgress(folder, LibraryJobPhase.Indexing, 2, 2));
     }
 
     private static async Task FlushBatchAsync(ILibraryIndex index, List<MediaItem> batch, CancellationToken cancellationToken)
@@ -374,6 +401,21 @@ public sealed class LibraryService : IAsyncDisposable
         }
     }
 
+    public async Task RecalcUseCountsAsync(CancellationToken cancellationToken = default)
+    {
+        foreach (var index in _open.Values)
+        {
+            try
+            {
+                await index.RecalcUseCountsAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Error($"recalc use counts {index.RootPath}", ex);
+            }
+        }
+    }
+
     public async Task SetTagErrorAsync(MediaItem item, string? error, CancellationToken cancellationToken = default)
     {
         if (_open.TryGetValue(item.LibraryRoot, out var index))
@@ -400,19 +442,7 @@ public sealed class LibraryService : IAsyncDisposable
 
             foreach (var tag in tags)
             {
-                if (merged.TryGetValue(tag.Name, out var existing))
-                {
-                    merged[tag.Name] = new TagRecord
-                    {
-                        Name = tag.Name,
-                        Category = tag.Category,
-                        UseCount = existing.UseCount + tag.UseCount
-                    };
-                }
-                else
-                {
-                    merged[tag.Name] = tag;
-                }
+                MergeTag(merged, tag);
             }
         }
 
@@ -427,7 +457,7 @@ public sealed class LibraryService : IAsyncDisposable
             IReadOnlyList<TagRecord> tags;
             try
             {
-                tags = await index.ListTagsAsync(5000, cancellationToken).ConfigureAwait(false);
+                tags = await index.ListTagsAsync(1_000_000, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -437,25 +467,53 @@ public sealed class LibraryService : IAsyncDisposable
 
             foreach (var tag in tags)
             {
-                var key = tag.Category + "\u001f" + tag.Name;
-                if (merged.TryGetValue(key, out var existing))
-                {
-                    merged[key] = new TagRecord
-                    {
-                        Name = tag.Name,
-                        Category = tag.Category,
-                        UseCount = existing.UseCount + tag.UseCount
-                    };
-                }
-                else
-                {
-                    merged[key] = tag;
-                }
+                MergeTag(merged, tag);
             }
         }
 
         return merged.Values.OrderByDescending(t => t.UseCount).ThenBy(t => t.Name).ToList();
     }
+
+    private static void MergeTag(Dictionary<string, TagRecord> merged, TagRecord tag)
+    {
+        var key = MergeKey(tag);
+        if (merged.TryGetValue(key, out var existing))
+        {
+            merged[key] = new TagRecord
+            {
+                Name = tag.Name,
+                Category = PreferCategory(existing.Category, tag.Category),
+                UseCount = existing.UseCount + tag.UseCount
+            };
+        }
+        else
+        {
+            merged[key] = tag;
+        }
+    }
+
+    private static string MergeKey(TagRecord tag) =>
+        string.Equals(tag.Category, "rating", StringComparison.OrdinalIgnoreCase)
+            ? "rating\u001f" + tag.Name
+            : tag.Name;
+
+    private static string PreferCategory(string? left, string? right)
+    {
+        if (IsListedCategory(left))
+        {
+            return left!;
+        }
+
+        if (IsListedCategory(right))
+        {
+            return right!;
+        }
+
+        return string.IsNullOrWhiteSpace(left) ? right ?? "general" : left;
+    }
+
+    private static bool IsListedCategory(string? category) =>
+        category is "character" or "copyright" or "artist" or "meta" or "rating";
 
     public async Task<IReadOnlyList<string>> ListExtensionsAsync(CancellationToken cancellationToken = default)
     {

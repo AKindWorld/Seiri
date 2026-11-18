@@ -19,6 +19,7 @@ internal static class CrashGuard
     private const uint ExceptionStackBufferOverrun = 0xC0000409;
     private const uint ExceptionInPageError = 0xC0000006;
     private const uint ExceptionArrayBounds = 0xC000008C;
+    private const uint ExecutionEngine = 0x80131506;
     private const int ExceptionContinueSearch = 0;
     private const uint GenericWrite = 0x40000000;
     private const uint FileShareReadWrite = 0x00000003;
@@ -61,9 +62,15 @@ internal static class CrashGuard
     {
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
         {
-            AppLog.Fatal(
-                "AppDomain.UnhandledException terminating=" + e.IsTerminating,
-                e.ExceptionObject as Exception ?? new Exception(Convert.ToString(e.ExceptionObject)));
+            var ex = e.ExceptionObject as Exception ?? new Exception(Convert.ToString(e.ExceptionObject));
+            AppLog.Fatal("AppDomain.UnhandledException terminating=" + e.IsTerminating, ex);
+            if (unchecked((uint)ex.HResult) == ExecutionEngine)
+            {
+                var line = $"{DateTimeOffset.Now:O} FATAL COR_E_EXECUTIONENGINE 0x{ExecutionEngine:X8} pid={Environment.ProcessId}{Environment.NewLine}";
+                WriteNative(_crashHandle, line);
+                WriteNative(_logHandle, line);
+            }
+
             AppLog.Flush();
         };
         TaskScheduler.UnobservedTaskException += (_, e) =>
@@ -93,13 +100,22 @@ internal static class CrashGuard
 
     private static void OnFirstChance(object? sender, FirstChanceExceptionEventArgs e)
     {
-        if (e.Exception is AccessViolationException
+        var ee = unchecked((uint)e.Exception.HResult) == ExecutionEngine;
+        if (ee
+            || e.Exception is AccessViolationException
             or SEHException
             or DllNotFoundException
             or BadImageFormatException
             or OutOfMemoryException)
         {
             AppLog.Fatal("FirstChance " + e.Exception.GetType().Name, e.Exception);
+            if (ee)
+            {
+                var line = $"{DateTimeOffset.Now:O} FATAL COR_E_EXECUTIONENGINE 0x{ExecutionEngine:X8} pid={Environment.ProcessId}{Environment.NewLine}";
+                WriteNative(_crashHandle, line);
+                WriteNative(_logHandle, line);
+            }
+
             AppLog.Flush();
         }
     }
@@ -125,7 +141,8 @@ internal static class CrashGuard
                 return ExceptionContinueSearch;
             }
 
-            var line = $"{DateTimeOffset.Now:O} FATAL native code=0x{record.ExceptionCode:X8} addr=0x{record.ExceptionAddress:X}{Environment.NewLine}";
+            var ee = record.ExceptionCode == ExecutionEngine ? " COR_E_EXECUTIONENGINE" : "";
+            var line = $"{DateTimeOffset.Now:O} FATAL native code=0x{record.ExceptionCode:X8}{ee} addr=0x{record.ExceptionAddress:X} pid={Environment.ProcessId}{Environment.NewLine}";
             WriteNative(_crashHandle, line);
             WriteNative(_logHandle, line);
         }
@@ -150,7 +167,8 @@ internal static class CrashGuard
 
         return (code & 0xF0000000) == 0xC0000000
             || (code & 0xFFFF0000) == 0x887A0000
-            || code is 0x8000FFFF or 0x80004005 or 0x8001010E or 0xC0000374 or 0xC0000417;
+            || code is 0x8000FFFF or 0x80004005 or 0x8001010E or 0xC0000374 or 0xC0000417
+            || code == ExecutionEngine;
     }
 
     private static IntPtr OpenLog(string path) =>

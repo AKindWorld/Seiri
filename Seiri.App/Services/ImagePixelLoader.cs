@@ -1,72 +1,29 @@
-using System.Drawing;
-using System.Drawing.Drawing2D;
-using System.Drawing.Imaging;
-using System.Runtime.InteropServices;
 using Seiri.Core.Models;
+using Seiri.Onnx;
 
 namespace Seiri.Services;
 
 public static class ImagePixelLoader
 {
     public static Task<TaggerImage> LoadAsync(string path, CancellationToken cancellationToken = default) =>
-        Task.Run(() => LoadGdi(path, maxEdge: 0), cancellationToken);
+        DecodeWorker.RunAsync(() => Load(path, maxEdge: 0), cancellationToken);
 
     public static Task<TaggerImage> LoadScaledAsync(
         string path,
         uint maxEdge = 448,
         CancellationToken cancellationToken = default) =>
-        Task.Run(() => LoadGdi(path, (int)maxEdge), cancellationToken);
+        DecodeWorker.RunAsync(() => Load(path, (int)maxEdge), cancellationToken);
 
     /// <summary>
-    /// GDI+ software decode. WinRT BitmapDecoder can use the GPU and TDRs
-    /// when DirectML is tagging on the same adapter.
+    /// GDI+ software decode first (shared with the tagger worker). WinRT
+    /// BitmapDecoder can use the GPU and TDRs when DirectML is tagging on
+    /// the same adapter — CLIP in this process still falls back to it.
     /// </summary>
-    private static TaggerImage LoadGdi(string path, int maxEdge)
+    private static TaggerImage Load(string path, int maxEdge)
     {
         try
         {
-            using var src = new Bitmap(path);
-            var w = src.Width;
-            var h = src.Height;
-            if (w <= 0 || h <= 0)
-            {
-                throw new InvalidDataException($"Could not decode '{path}'.");
-            }
-
-            var nw = w;
-            var nh = h;
-            if (maxEdge > 0)
-            {
-                var factor = Math.Min(1.0, maxEdge / (double)Math.Max(w, h));
-                nw = Math.Max(1, (int)Math.Round(w * factor));
-                nh = Math.Max(1, (int)Math.Round(h * factor));
-            }
-
-            using var dest = new Bitmap(nw, nh, PixelFormat.Format32bppArgb);
-            using (var g = Graphics.FromImage(dest))
-            {
-                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                g.DrawImage(src, 0, 0, nw, nh);
-            }
-
-            var rect = new Rectangle(0, 0, nw, nh);
-            var data = dest.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
-            try
-            {
-                var bgra = new byte[nw * nh * 4];
-                var stride = Math.Abs(data.Stride);
-                for (var y = 0; y < nh; y++)
-                {
-                    Marshal.Copy(IntPtr.Add(data.Scan0, y * stride), bgra, y * nw * 4, nw * 4);
-                }
-
-                return new TaggerImage { Bgra = bgra, Width = nw, Height = nh };
-            }
-            finally
-            {
-                dest.UnlockBits(data);
-            }
+            return CpuImageLoader.LoadGdi(path, maxEdge);
         }
         catch (Exception ex) when (ex is not OperationCanceledException and not InvalidDataException)
         {

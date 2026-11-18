@@ -7,6 +7,28 @@ namespace Seiri.Infrastructure;
 
 public sealed class FileMediaScanner : IMediaScanner
 {
+    public int CountMedia(string libraryRoot, string generatedFolderName)
+    {
+        var root = LibraryNesting.Normalize(libraryRoot);
+        var count = 0;
+        try
+        {
+            foreach (var file in EnumerateMedia(root, generatedFolderName))
+            {
+                if (MediaExtensions.Classify(file.Extension) is not null)
+                {
+                    count++;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error($"count media {root}", ex);
+        }
+
+        return count;
+    }
+
     public async IAsyncEnumerable<MediaItem> ScanAsync(
         string libraryRoot,
         string generatedFolderName,

@@ -8,5 +8,7 @@ public sealed class LibraryInfo
     public bool Recursive { get; init; } = true;
     public DateTimeOffset? LastScanAt { get; init; }
     public int FileCount { get; init; }
+    public int ImageCount { get; init; }
+    public int VideoCount { get; init; }
     public bool IsOffline { get; init; }
 }
