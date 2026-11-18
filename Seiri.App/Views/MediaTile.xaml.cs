@@ -31,6 +31,11 @@ public sealed partial class MediaTile : UserControl
         get => _item;
         set
         {
+            if (ReferenceEquals(_item, value))
+            {
+                return;
+            }
+
             _item = value;
             ApplyItem();
         }
@@ -85,7 +90,7 @@ public sealed partial class MediaTile : UserControl
         {
             if (serial == _loadSerial)
             {
-                await LoadThumbAsync();
+                QueueLoadThumb();
             }
         }
     }
@@ -97,7 +102,7 @@ public sealed partial class MediaTile : UserControl
             return;
         }
 
-        _ = LoadThumbAsync();
+        QueueLoadThumb();
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)
@@ -135,22 +140,48 @@ public sealed partial class MediaTile : UserControl
         TagBadge.Visibility = item is { TagCount: > 0 } ? Visibility.Visible : Visibility.Collapsed;
         VideoMark.Visibility = item?.Kind == MediaKind.Video ? Visibility.Visible : Visibility.Collapsed;
         ApplySelection();
-        _ = LoadThumbAsync();
+        QueueLoadThumb();
     }
 
-    private async Task LoadThumbAsync()
+    private void QueueLoadThumb()
     {
         var serial = ++_loadSerial;
-        var item = Item;
-        if (item is null)
+        if (Item is null)
         {
             ThumbImage.Source = null;
             return;
         }
 
+        var queue = DispatcherQueue ?? App.DispatcherQueue;
+        if (queue is not null)
+        {
+            queue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            {
+                if (serial == _loadSerial && Item is not null)
+                {
+                    var decodeWidth = DecodeWidth();
+                    _ = LoadThumbAsync(serial, decodeWidth);
+                }
+            });
+        }
+        else
+        {
+            var decodeWidth = DecodeWidth();
+            _ = LoadThumbAsync(serial, decodeWidth);
+        }
+    }
+
+    private async Task LoadThumbAsync(int serial, int decodeWidth)
+    {
+        var item = Item;
+        if (item is null || serial != _loadSerial)
+        {
+            return;
+        }
+
         try
         {
-            await App.Shell.Thumbs.EnsureAsync(item).ConfigureAwait(true);
+            await App.Shell.Thumbs.EnsureAsync(item).ConfigureAwait(false);
             if (serial != _loadSerial || !ReferenceEquals(Item, item))
             {
                 return;
@@ -162,23 +193,20 @@ public sealed partial class MediaTile : UserControl
                 return;
             }
 
-            var decodeWidth = DecodeWidth();
             var hardware = App.Shell.UseHardwareAcceleration && !GpuWork.YieldGpuToOnnx;
-            await UiThread.RunAsync(async () =>
+            var source = await TileImageFactory.CreateAsync(path, decodeWidth, hardware).ConfigureAwait(false);
+            if (serial != _loadSerial || !ReferenceEquals(Item, item))
             {
-                if (serial != _loadSerial || !ReferenceEquals(Item, item))
-                {
-                    return;
-                }
+                return;
+            }
 
-                var source = await TileImageFactory.CreateAsync(path, decodeWidth, hardware).ConfigureAwait(true);
-                if (serial != _loadSerial || !ReferenceEquals(Item, item))
+            await UiThread.RunAsync(() =>
+            {
+                if (serial == _loadSerial && ReferenceEquals(Item, item))
                 {
-                    return;
+                    ThumbImage.Source = source;
                 }
-
-                ThumbImage.Source = source;
-            }).ConfigureAwait(true);
+            }).ConfigureAwait(false);
         }
         catch
         {

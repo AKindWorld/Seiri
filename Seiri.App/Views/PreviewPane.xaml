@@ -18,11 +18,11 @@
                         MinWidth="0"
                         Padding="10,4,6,4"
                         HorizontalAlignment="Stretch"
-                        AutomationProperties.Name="{x:Bind Name, Mode=OneWay}"
+                        AutomationProperties.Name="{x:Bind Name, Mode=OneTime}"
                         Click="OnSearchTag"
-                        Content="{x:Bind Name, Mode=OneWay}"
+                        Content="{x:Bind Name, Mode=OneTime}"
                         Style="{StaticResource SubtleButtonStyle}"
-                        Tag="{x:Bind Mode=OneWay}"
+                        Tag="{x:Bind Mode=OneTime}"
                         ToolTipService.ToolTip="Search this tag" />
                     <Button
                         Width="28"
@@ -31,7 +31,7 @@
                         AutomationProperties.Name="Remove tag"
                         Click="OnRemoveTag"
                         Style="{StaticResource SubtleButtonStyle}"
-                        Tag="{x:Bind Mode=OneWay}"
+                        Tag="{x:Bind Mode=OneTime}"
                         ToolTipService.ToolTip="Remove tag">
                         <FontIcon FontSize="10" Glyph="&#xE711;" />
                     </Button>
@@ -77,7 +77,7 @@
                             <ItemsRepeater.ItemTemplate>
                                 <DataTemplate x:DataType="models:MediaItem">
                                     <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" CornerRadius="4">
-                                        <Image Stretch="UniformToFill" Source="{x:Bind local:PreviewPane.ThumbFromPath(ThumbFullPath), Mode=OneWay}" />
+                                        <Image Stretch="UniformToFill" Source="{x:Bind local:PreviewPane.ThumbFromPath(ThumbFullPath), Mode=OneTime}" />
                                     </Border>
                                 </DataTemplate>
                             </ItemsRepeater.ItemTemplate>

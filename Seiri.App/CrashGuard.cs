@@ -141,8 +141,32 @@ internal static class CrashGuard
                 return ExceptionContinueSearch;
             }
 
-            var ee = record.ExceptionCode == ExecutionEngine ? " COR_E_EXECUTIONENGINE" : "";
-            var line = $"{DateTimeOffset.Now:O} FATAL native code=0x{record.ExceptionCode:X8}{ee} addr=0x{record.ExceptionAddress:X} pid={Environment.ProcessId}{Environment.NewLine}";
+            var extra = "";
+            if (record.ExceptionCode == ExecutionEngine)
+            {
+                extra = " COR_E_EXECUTIONENGINE";
+            }
+            else if (record.ExceptionCode == 0xC000027B)
+            {
+                extra = " STATUS_STOWED_EXCEPTION";
+                if (record.NumberParameters >= 2 && record.ExceptionInformation0 != IntPtr.Zero)
+                {
+                    try
+                    {
+                        var pStowed = Marshal.ReadIntPtr(record.ExceptionInformation0);
+                        if (pStowed != IntPtr.Zero)
+                        {
+                            var hresult = Marshal.ReadInt32(pStowed, 8);
+                            extra += $" StowedHResult=0x{hresult:X8}";
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+
+            var line = $"{DateTimeOffset.Now:O} FATAL native code=0x{record.ExceptionCode:X8}{extra} addr=0x{record.ExceptionAddress:X} pid={Environment.ProcessId}{Environment.NewLine}";
             WriteNative(_crashHandle, line);
             WriteNative(_logHandle, line);
         }
@@ -211,6 +235,11 @@ internal static class CrashGuard
         public IntPtr ExceptionRecordPtr;
         public IntPtr ExceptionAddress;
         public uint NumberParameters;
+        public uint __alignment;
+        public IntPtr ExceptionInformation0;
+        public IntPtr ExceptionInformation1;
+        public IntPtr ExceptionInformation2;
+        public IntPtr ExceptionInformation3;
     }
 
     [DllImport("kernel32.dll")]

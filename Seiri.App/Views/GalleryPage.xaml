@@ -25,7 +25,7 @@
             </local:GalleryTemplateSelector.HeaderTemplate>
             <local:GalleryTemplateSelector.TileTemplate>
                 <DataTemplate x:DataType="models:GalleryEntry">
-                    <local:MediaTile Item="{x:Bind Item, Mode=OneWay}" />
+                    <local:MediaTile Item="{x:Bind Item, Mode=OneTime}" />
                 </DataTemplate>
             </local:GalleryTemplateSelector.TileTemplate>
         </local:GalleryTemplateSelector>

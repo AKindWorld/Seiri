@@ -2,6 +2,7 @@ using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Graphics.Imaging;
 using Windows.Storage;
+using Windows.Storage.Streams;
 
 namespace Seiri.Services;
 
@@ -24,10 +25,11 @@ public static class TileImageFactory
         {
             if (hardware)
             {
-                var image = new BitmapImage { DecodePixelWidth = decodeWidth };
-                var storage = await StorageFile.GetFileFromPathAsync(path);
-                using var winrt = await storage.OpenReadAsync();
-                await image.SetSourceAsync(winrt);
+                var image = new BitmapImage
+                {
+                    DecodePixelWidth = decodeWidth,
+                    UriSource = new Uri(path)
+                };
                 return image;
             }
 
@@ -50,8 +52,8 @@ public static class TileImageFactory
 
     private static async Task<SoftwareBitmap?> DecodeSoftwareAsync(string path, int decodeWidth)
     {
-        var file = await StorageFile.GetFileFromPathAsync(path);
-        using var stream = await file.OpenReadAsync();
+        using var fileStream = File.OpenRead(path);
+        using var stream = fileStream.AsRandomAccessStream();
         var decoder = await BitmapDecoder.CreateAsync(stream);
         var w = decoder.PixelWidth;
         var h = decoder.PixelHeight;

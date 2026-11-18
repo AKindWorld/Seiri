@@ -182,24 +182,24 @@
                             <Grid
                                 Padding="4,6"
                                 ColumnSpacing="12"
-                                AutomationProperties.Name="{x:Bind Label, Mode=OneWay}">
+                                AutomationProperties.Name="{x:Bind Label, Mode=OneTime}">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
                                 <StackPanel>
-                                    <TextBlock Text="{x:Bind Label, Mode=OneWay}" TextWrapping="NoWrap" />
+                                    <TextBlock Text="{x:Bind Label, Mode=OneTime}" TextWrapping="NoWrap" />
                                     <TextBlock
                                         FontSize="12"
                                         Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                        Text="{x:Bind Detail, Mode=OneWay}" />
+                                        Text="{x:Bind Detail, Mode=OneTime}" />
                                 </StackPanel>
                                 <TextBlock
                                     Grid.Column="1"
                                     VerticalAlignment="Center"
                                     FontSize="11"
                                     Foreground="{ThemeResource TextFillColorTertiaryBrush}"
-                                    Text="{x:Bind Kind, Mode=OneWay}" />
+                                    Text="{x:Bind Kind, Mode=OneTime}" />
                             </Grid>
                         </DataTemplate>
                     </ListView.ItemTemplate>

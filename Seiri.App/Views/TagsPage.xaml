@@ -44,9 +44,9 @@
                         <DataTemplate x:DataType="models:TagRecord">
                             <Button
                                 Click="OnUnstageInclude"
-                                Content="{x:Bind Name, Mode=OneWay}"
+                                Content="{x:Bind Name, Mode=OneTime}"
                                 Style="{StaticResource SubtleButtonStyle}"
-                                Tag="{x:Bind Mode=OneWay}" />
+                                Tag="{x:Bind Mode=OneTime}" />
                         </DataTemplate>
                     </ItemsRepeater.ItemTemplate>
                 </ItemsRepeater>
@@ -59,9 +59,9 @@
                         <DataTemplate x:DataType="models:TagRecord">
                             <Button
                                 Click="OnUnstageExclude"
-                                Content="{x:Bind Name, Mode=OneWay}"
+                                Content="{x:Bind Name, Mode=OneTime}"
                                 Style="{StaticResource SubtleButtonStyle}"
-                                Tag="{x:Bind Mode=OneWay}" />
+                                Tag="{x:Bind Mode=OneTime}" />
                         </DataTemplate>
                     </ItemsRepeater.ItemTemplate>
                 </ItemsRepeater>
@@ -112,7 +112,7 @@
                                     Click="OnExclude"
                                     Content="−"
                                     Style="{StaticResource SubtleButtonStyle}"
-                                    Tag="{x:Bind Mode=OneWay}"
+                                    Tag="{x:Bind Mode=OneTime}"
                                     ToolTipService.ToolTip="Exclude" />
                                 <Button
                                     Grid.Column="1"
@@ -121,10 +121,10 @@
                                     Click="OnSearch"
                                     Padding="4,6"
                                     Style="{StaticResource SubtleButtonStyle}"
-                                    Tag="{x:Bind Mode=OneWay}"
-                                    ToolTipService.ToolTip="{x:Bind Name, Mode=OneWay}">
+                                    Tag="{x:Bind Mode=OneTime}"
+                                    ToolTipService.ToolTip="{x:Bind Name, Mode=OneTime}">
                                     <TextBlock
-                                        Text="{x:Bind Display, Mode=OneWay}"
+                                        Text="{x:Bind Display, Mode=OneTime}"
                                         TextTrimming="CharacterEllipsis" />
                                 </Button>
                                 <Button
@@ -133,7 +133,7 @@
                                     Click="OnInclude"
                                     Content="+"
                                     Style="{StaticResource SubtleButtonStyle}"
-                                    Tag="{x:Bind Mode=OneWay}"
+                                    Tag="{x:Bind Mode=OneTime}"
                                     ToolTipService.ToolTip="Include" />
                             </Grid>
                         </Border>
